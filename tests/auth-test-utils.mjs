@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import * as vue from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
+import { createMemoryHistory } from 'vue-router'
 import * as errors from '../src/lib/auth-errors.js'
 import * as validation from '../src/lib/validation.js'
 import { useActiveView } from '../src/composables/useActiveView.js'
@@ -54,6 +55,29 @@ export async function storeWith(mock, update = async () => ({ error: null }), ov
   delete globalThis[key]
   setActivePinia(createPinia())
   return useAuthStore()
+}
+
+// Use the production route table and guards without web history or Vite imports.
+export async function routerWith(auth, views = {}) {
+  const key = `__routerTest${++moduleId}`
+  const source = (await readFile(new URL('../src/router/index.js', import.meta.url), 'utf8'))
+    .replace("from 'vue-router'", `from '${import.meta.resolve('vue-router')}'`)
+    .replace('createRouter, createWebHistory', 'createRouter')
+    .replace(/^import (\w+) from '.*\.vue'\r?\n/gm, 'const $1 = views.$1 ?? {}\n')
+    .replace(/\(\) => import\('[^']*\/(\w+)\.vue'\)/g, '(views.$1 ?? {})')
+    .replace("'../lib/auth-redirect'", `'${dataModule(helperSource)}'`)
+    .replace("import { pinia } from '../stores'", 'const pinia = {}')
+    .replace("import { useAuthStore } from '../stores/auth'", 'const useAuthStore = () => auth')
+    .replace('createWebHistory(import.meta.env.BASE_URL)', 'history')
+  globalThis[key] = { auth, views, history: createMemoryHistory(), document: { title: '' } }
+  try {
+    const { default: router } = await import(dataModule(
+      `const { auth, views, history, document } = globalThis.${key}\n${source}`,
+    ))
+    return router
+  } finally {
+    delete globalThis[key]
+  }
 }
 
 export function deferred() {

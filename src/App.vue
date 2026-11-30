@@ -14,6 +14,8 @@ const router = useRouter()
 
 const logoutError = ref('')
 
+// Until the first navigation commits, the route has no layout metadata.
+const isAppReady = computed(() => auth.isReady && route.matched.length > 0)
 const isAuthLayout = computed(() => route.meta.layout === 'auth')
 const showHeader = computed(() => auth.isAuthenticated && !isAuthLayout.value)
 const isLoggingOut = computed(() => auth.pendingAction === 'signOut')
@@ -57,7 +59,7 @@ watch(
 
 <template>
   <div class="min-h-screen bg-slate-50 text-slate-900">
-    <div v-if="!auth.isReady" class="grid min-h-screen place-items-center px-4">
+    <div v-if="!isAppReady" class="grid min-h-screen place-items-center px-4">
       <div class="flex items-center gap-3 text-sm text-slate-600" role="status" aria-live="polite">
         <AppSpinner class="size-5 text-blue-600" label="Завантажуємо планер" />
         Завантажуємо планер…

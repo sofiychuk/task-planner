@@ -1,14 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { readFile } from 'node:fs/promises'
 import { reactive } from 'vue'
-import { createMemoryHistory } from 'vue-router'
 import { createClient } from '@supabase/supabase-js'
 import { getUserWithToken, updatePasswordWithToken } from '../src/lib/password-update.js'
 import { createAuthStorage, importIncomingSession } from '../src/lib/incoming-session.js'
 import { logAuthError } from '../src/lib/auth-diagnostics.js'
 import {
-  helpers, helperSource, dataModule, location, storeWith, deferred, sessionFor,
+  helpers, location, storeWith, routerWith, deferred, sessionFor,
   authMock, mountView, flush,
 } from './auth-test-utils.mjs'
 
@@ -423,28 +421,17 @@ test('diagnostics never include arbitrary names, messages, codes, URLs, or neste
 })
 
 test('actual router guards await initialization, protect routes, sanitize redirects and intercept recovery', async () => {
-  const source = (await readFile(new URL('../src/router/index.js', import.meta.url), 'utf8'))
-    .replace("from 'vue-router'", `from '${import.meta.resolve('vue-router')}'`)
-    .replace('createRouter, createWebHistory', 'createRouter')
-    .replace(/^import (\w+) from '.*\.vue'\r?\n/gm, 'const $1 = {}\n')
-    .replace("'../lib/auth-redirect'", `'${dataModule(helperSource)}'`)
-    .replace("import { pinia } from '../stores'", 'const pinia = {}')
-    .replace("import { useAuthStore } from '../stores/auth'", 'const useAuthStore = () => globalThis.__routerAuth')
-    .replace('createWebHistory(import.meta.env.BASE_URL)', 'globalThis.__routerHistory')
-    .replace(/\(\) => import\('[^']+'\)/g, '{}')
   location('/planner#access_token=synthetic&refresh_token=synthetic&type=signup')
   helpers.clearCapturedAuthState()
-  globalThis.document = { title: '' }
-  globalThis.__routerHistory = createMemoryHistory()
   let initialized = 0
-  globalThis.__routerAuth = { isAuthenticated: false, initialize: async () => { initialized++ } }
-  const { default: router } = await import(dataModule(source))
+  const auth = { isAuthenticated: false, initialize: async () => { initialized++ } }
+  const router = await routerWith(auth)
   try {
     await router.push('/planner?access_token=synthetic&x=1#refresh_token=synthetic')
     assert.equal(router.currentRoute.value.name, 'login')
     assert.equal(router.currentRoute.value.query.redirect, '/planner?x=1')
     assert.doesNotMatch(router.currentRoute.value.fullPath, /synthetic/)
-    globalThis.__routerAuth.isAuthenticated = true
+    auth.isAuthenticated = true
     await router.push('/login?redirect=%2Fplanner')
     assert.equal(router.currentRoute.value.name, 'planner')
     await router.push('/auth/callback?token_hash=synthetic&type=signup')
@@ -474,9 +461,6 @@ test('actual router guards await initialization, protect routes, sanitize redire
     assert.deepEqual(router.currentRoute.value.query, { recoveryAttempt: '1' })
     assert.ok(initialized >= 3)
   } finally {
-    delete globalThis.__routerAuth
-    delete globalThis.__routerHistory
-    delete globalThis.document
     helpers.clearCapturedAuthState()
   }
 })
