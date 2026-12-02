@@ -101,14 +101,19 @@ test('Dashboard, Planner and Settings render distinct content after normal navig
   for (const name of ['DashboardView', 'PlannerView', 'SettingsView']) {
     views[name] = { render: await renderFor(`views/${name}`) }
   }
+  views.PlannerView.setup = () => ({
+    error: '', busy: false, ready: true, pending: null, title: '', selectedDay: '2026-12-02',
+    undated: [], selected: [], reload() {}, create() {},
+  })
+  views.PlannerView.components = { ...authComponents, FormField: () => h('input'), PlannerTaskDate: () => h('button') }
   const router = await routerWith(auth, views)
   const renderShell = await mountShell(t, auth, router)
 
   for (const [path, destination, heading, content] of [
     ['/missing-page', '/', 'Dashboard', 'Тут буде загальна статистика та прогрес.'],
-    ['/planner', '/planner', 'Мої завдання', 'Тут буде список ваших завдань.'],
+    ['/planner', '/planner', 'Мої завдання', 'Обраний день'],
     ['/settings', '/settings', 'Settings', 'Тут будуть налаштування користувача.'],
-    ['/login?redirect=%2Fplanner', '/planner', 'Мої завдання', 'Тут буде список ваших завдань.'],
+    ['/login?redirect=%2Fplanner', '/planner', 'Мої завдання', 'Без дати'],
   ]) {
     await router.push(path)
     assert.equal(router.currentRoute.value.path, destination)

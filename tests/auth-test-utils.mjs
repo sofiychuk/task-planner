@@ -125,9 +125,13 @@ export function authMock(initial = sessionFor('A')) {
 // rendering and external dependencies are replaced; Vue owns lifecycle/watchers.
 // This is not a browser/E2E test and does not claim native history coverage.
 export async function mountView(name, auth, exposed, overrides = {}) {
-  const source = await readFile(new URL(
-    name === 'App' ? '../src/App.vue' : `../src/views/auth/${name}.vue`, import.meta.url,
-  ), 'utf8')
+  const path = name === 'App' ? '../src/App.vue'
+    : name === 'PlannerView' ? '../src/views/PlannerView.vue' : `../src/views/auth/${name}.vue`
+  return mountSfc(path, auth, exposed, overrides)
+}
+
+export async function mountSfc(path, auth, exposed, overrides = {}) {
+  const source = await readFile(new URL(path, import.meta.url), 'utf8')
   const script = source.match(/<script setup>([\s\S]*?)<\/script>/)[1]
     .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
   const navigations = []
