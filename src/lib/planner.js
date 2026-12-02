@@ -15,9 +15,26 @@ export function logicalDay(instant, settings = {}) {
 }
 
 export function isCalendarDay(value) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number(value.slice(0, 4)) < 1) return false
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || Number(value.slice(0, 4)) < 1) return false
   const date = new Date(`${value}T00:00:00Z`)
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value
+}
+
+export function stepCalendarDay(day, offset) {
+  if (!isCalendarDay(day)) return day
+  const date = new Date(`${day}T00:00:00Z`)
+  date.setUTCDate(date.getUTCDate() + offset)
+  const next = date.toISOString().slice(0, 10)
+  return isCalendarDay(next) ? next : day
+}
+
+const calendarLabel = new Intl.DateTimeFormat('uk-UA', {
+  timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long',
+})
+
+export function formatCalendarDay(day, includeYear = false) {
+  const label = calendarLabel.format(new Date(`${day}T00:00:00Z`))
+  return label[0].toLocaleUpperCase('uk-UA') + label.slice(1) + (includeYear ? ` ${day.slice(0, 4)}` : '')
 }
 
 async function checked(query) {
@@ -35,12 +52,12 @@ export function createPlannerRepository(client, userId) {
       ?? { time_zone: 'UTC', logical_day_start: '00:00:00' }
   }
 
-  async function ensureOccurrence(taskId) {
+  async function ensureOccurrence(taskId, day = null) {
     // The same UUID is used in the two different tables. DO NOTHING on retry:
     // never reset an occurrence's already assigned day or goal snapshot.
     await checked(client.from('task_occurrences').upsert({
       id: taskId, user_id: userId, task_id: taskId,
-      task_kind: 'once', planned_day: null, original_day: null,
+      task_kind: 'once', planned_day: day, original_day: day,
     }, { onConflict: 'id', ignoreDuplicates: true }))
   }
 
@@ -65,12 +82,14 @@ export function createPlannerRepository(client, userId) {
     async create(draft) {
       const title = draft.title.trim()
       if (!title) throw new Error('Введіть назву завдання.')
+      const day = draft.day ?? null
+      if (day !== null && !isCalendarDay(day)) throw new Error('Оберіть коректну дату.')
       await checked(client.from('tasks').upsert({
         id: draft.id, user_id: userId, title, kind: 'once', metric: 'binary',
         target_min: 1, target_max: 1,
       }, { onConflict: 'id', ignoreDuplicates: true }))
       try {
-        await ensureOccurrence(draft.id)
+        await ensureOccurrence(draft.id, day)
       } catch {
         throw new Error('Завдання збережено, але його появу ще не створено. Повторіть спробу — дубліката не буде.')
       }

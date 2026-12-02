@@ -46,6 +46,8 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  readonly: Boolean,
+  autofocus: Boolean,
   maxlength: {
     type: [String, Number],
     default: undefined,
@@ -104,6 +106,8 @@ const inputClasses = computed(() => [
         :autocomplete="autocomplete"
         :required="required"
         :disabled="disabled"
+        :readonly="readonly"
+        :autofocus="autofocus"
         :maxlength="maxlength"
         :inputmode="inputmode"
         :autocapitalize="autocapitalize"

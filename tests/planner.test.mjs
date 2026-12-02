@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
-import { compile, createSSRApp, effectScope, h, reactive } from 'vue'
+import { compile, createSSRApp, effectScope, h, reactive, ref } from 'vue'
 import { parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
 import { createClient } from '@supabase/supabase-js'
 import { usePlanner } from '../src/composables/usePlanner.js'
-import { createPlannerRepository, isCalendarDay, logicalDay } from '../src/lib/planner.js'
+import { createPlannerRepository, formatCalendarDay, isCalendarDay, logicalDay, stepCalendarDay } from '../src/lib/planner.js'
 import { deferred, flush, mountSfc, mountView } from './auth-test-utils.mjs'
 import { memoryStorage, plannerDatabase } from './planner-test-utils.mjs'
 
@@ -106,6 +106,123 @@ test('lost task response and double submit reuse the persisted draft ID', async 
   p.stop()
 })
 
+test('dated creation keeps the original draft after a failed occurrence and restores it on remount', async () => {
+  const db = plannerDatabase()
+  const first = await page(db)
+  db.fail('task_occurrences')
+  first.state.title.value = 'На запланований день'
+  assert.equal(await first.state.create('2026-12-03'), false)
+  const draft = { ...first.state.pending.value }
+  assert.equal(draft.day, '2026-12-03')
+  first.stop()
+
+  const next = await page(db, first.storage)
+  assert.deepEqual(next.state.pending.value, draft)
+  assert.equal(await next.state.create('2026-12-05'), true, 'Retry uses the original date')
+  assert.equal(next.state.selectedDay.value, '2026-12-02')
+  assert.equal(next.state.undated.value.length, 0)
+  next.state.selectedDay.value = draft.day
+  assert.equal(next.state.selected.value[0].id, draft.id)
+  assert.equal(db.rows.task_occurrences[0].original_day, draft.day)
+  assert.equal(db.rows.tasks.length, 1)
+  assert.equal(db.rows.task_occurrences.length, 1)
+  next.stop()
+})
+
+test('retry after a failed refresh does not create a duplicate or overwrite a moved date', async () => {
+  const db = plannerDatabase()
+  const p = await page(db)
+  db.fail('tasks', 'select')
+  p.state.title.value = 'Уже записано'
+  assert.equal(await p.state.create('2026-12-03'), false)
+  const draft = p.state.pending.value
+  assert.equal(p.state.title.value, 'Уже записано')
+  assert.equal(db.rows.task_occurrences[0].planned_day, draft.day)
+  await createPlannerRepository(db.client, 'A').assign(draft.id, '2026-12-04')
+  assert.equal(await p.state.create(), true)
+  assert.equal(p.state.pending.value, null)
+  assert.equal(db.rows.tasks.length, 1)
+  assert.equal(db.rows.task_occurrences.length, 1)
+  assert.equal(db.rows.task_occurrences[0].planned_day, '2026-12-04')
+  assert.equal(db.rows.task_occurrences[0].original_day, '2026-12-03')
+  p.stop()
+})
+
+test('dialog resets on open, blocks advanced settings and preserves input when save fails', async () => {
+  const title = ref('Previous draft')
+  let success = false
+  const submissions = []
+  const props = reactive({
+    ready: true, busy: false, pending: null,
+    createTask: async day => { submissions.push({ title: title.value, day }); return success },
+  })
+  const { state, unmount } = await mountSfc('../src/components/PlannerCreateTaskDialog.vue', {}, [
+    'dialog', 'advanced', 'day', 'days', 'executionType', 'minimum', 'maximum',
+    'open', 'submit', 'returnToOnce', 'shownDay',
+  ], { defineModel: () => title, defineProps: () => props })
+  state.dialog.value = { open: false, showModal() { this.open = true }, close() { this.open = false } }
+  state.advanced.value = { open: true }
+  state.day.value = '2026-12-02'
+  await state.open()
+  assert.equal(state.dialog.value.open, true)
+  assert.equal(state.advanced.value.open, false)
+  assert.equal(state.day.value, '')
+  assert.equal(title.value, '')
+  assert.equal(state.executionType.value, 'binary')
+
+  title.value = 'Нова чернетка'
+  state.shownDay.value = '2026-12-04'
+  state.days.value = ['Середа', 'П’ятниця']
+  await state.submit()
+  await state.returnToOnce()
+  assert.deepEqual(state.days.value, [])
+  state.executionType.value = 'quantity'
+  await state.submit()
+  state.minimum.value = '2'
+  state.maximum.value = '5'
+  state.executionType.value = 'duration'
+  await state.submit()
+  assert.equal(state.minimum.value, '')
+  assert.equal(state.maximum.value, '')
+  state.minimum.value = '10'
+  state.maximum.value = '20'
+  assert.equal(submissions.length, 0)
+  await state.returnToOnce()
+  assert.equal(state.executionType.value, 'binary')
+  assert.equal(state.minimum.value, '')
+  assert.equal(state.maximum.value, '')
+  await state.submit()
+  assert.deepEqual(submissions, [{ title: 'Нова чернетка', day: '2026-12-04' }])
+  assert.equal(state.dialog.value.open, true)
+  assert.equal(state.day.value, '2026-12-04')
+  assert.equal(title.value, 'Нова чернетка')
+  success = true
+  await state.submit()
+  assert.equal(state.dialog.value.open, false)
+  await state.open()
+  title.value = 'Без дати'
+  await state.submit()
+  assert.deepEqual(submissions.at(-1), { title: 'Без дати', day: '' })
+  assert.equal(state.dialog.value.open, false)
+  unmount()
+})
+
+test('the optional calendar date can be selected and cleared independently', async (t) => {
+  const day = ref('')
+  const { state, unmount } = await mountSfc('../src/components/PlannerCalendarButton.vue', {}, [
+    'trigger', 'select', 'clear',
+  ], { defineModel: () => day, defineProps: () => ({ clearable: true }), isCalendarDay })
+  t.after(unmount)
+  let focused = false
+  state.trigger.value = { focus() { focused = true } }
+
+  state.select({ target: { value: '2026-12-04' } })
+  assert.equal(day.value, '2026-12-04')
+  state.clear()
+  assert.equal(day.value, '')
+  assert.equal(focused, true)
+})
+
 test('orphan task can be repaired without the original browser draft', async () => {
   const db = plannerDatabase()
   const repo = createPlannerRepository(db.client, 'A')
@@ -182,6 +299,7 @@ test('blank title, invalid dates and storage failures never write tasks', async 
   const db = plannerDatabase()
   const repo = createPlannerRepository(db.client, 'A')
   await assert.rejects(repo.create({ id: 'empty', title: '  ' }))
+  await assert.rejects(repo.create({ id: 'invalid-date', title: 'Invalid', day: '2026-02-30' }))
   for (const value of ['', '2026-02-30', '2026-13-02', '0000-01-01', 'bad']) {
     assert.equal(isCalendarDay(value), false)
     await assert.rejects(repo.assign('missing', value))
@@ -193,6 +311,15 @@ test('blank title, invalid dates and storage failures never write tasks', async 
   assert.equal(db.rows.tasks.length, 0)
   assert.equal(p.state.error.value, 'Storage blocked')
   p.stop()
+})
+
+test('day navigation uses calendar arithmetic across month, year, leap and DST boundaries', () => {
+  assert.equal(stepCalendarDay('2026-12-01', -1), '2026-11-30')
+  assert.equal(stepCalendarDay('2026-11-30', 1), '2026-12-01')
+  assert.equal(stepCalendarDay('2026-12-31', 1), '2027-01-01')
+  assert.equal(stepCalendarDay('2028-03-01', -1), '2028-02-29')
+  assert.equal(stepCalendarDay('2026-03-29', 1), '2026-03-30')
+  assert.equal(formatCalendarDay('2026-12-02'), 'Середа, 2 грудня')
 })
 
 test('logical day respects boundary, calendar rollover, DST and non-integer time zones', () => {
@@ -218,10 +345,12 @@ test('actual PlannerView script/template renders selected task and persisted che
   async function mount() {
     const view = await mountView('PlannerView', reactive({ user: { id: 'A' } }), [
       'title', 'selectedDay', 'undated', 'selected', 'error', 'busy', 'ready', 'pending',
-      'reload', 'create', 'repair', 'assign', 'complete', 'handleCompletion',
+      'reload', 'create', 'repair', 'assign', 'complete', 'handleCompletion', 'moveDay', 'formatCalendarDay',
     ], {
       getSupabase: () => db.client,
       usePlanner: options => usePlanner({ ...options, storage }),
+      stepCalendarDay,
+      formatCalendarDay,
     })
     await flush()
     return {
@@ -232,7 +361,8 @@ test('actual PlannerView script/template renders selected task and persisted che
         components: {
           AuthAlert: props => h('p', props.message),
           AppSpinner: () => h('span'),
-          FormField: () => h('input'),
+           PlannerCreateTaskDialog: () => h('button'),
+           PlannerCalendarButton: (_, { slots }) => h('button', slots.default()),
           PlannerTaskDate,
         },
       })),

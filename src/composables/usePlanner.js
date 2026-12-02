@@ -1,5 +1,5 @@
 import { computed, onScopeDispose, ref, watch } from 'vue'
-import { createPlannerRepository, logicalDay } from '../lib/planner.js'
+import { createPlannerRepository, isCalendarDay, logicalDay } from '../lib/planner.js'
 
 export function usePlanner({ auth, client, storage = globalThis.localStorage, now = () => new Date() }) {
   const title = ref('')
@@ -58,23 +58,29 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage, no
     return run((repo, version) => refresh(repo, version), 'Не вдалося завантажити завдання. Повторіть спробу.')
   }
 
-  async function create() {
-    if (!ready.value) return
+  async function create(day = '') {
+    if (!ready.value) return false
     return run(async (repo, version) => {
-      const text = title.value.trim()
-      if (!text) throw new Error('Введіть назву завдання.')
-      if (!pending.value) savePending({ id: crypto.randomUUID(), title: text })
+      if (!pending.value) {
+        const text = title.value.trim()
+        if (!text) throw new Error('Введіть назву завдання.')
+        if (day && !isCalendarDay(day)) throw new Error('Оберіть коректну дату.')
+        savePending({ id: crypto.randomUUID(), title: text, day: day || null })
+      }
       await repo.create(pending.value)
-      if (version !== generation) return
-      savePending(null)
-      title.value = ''
+      if (version !== generation) return false
+      // Keep the same draft even if the write succeeded but the refresh fails.
       await refresh(repo, version)
+      if (version !== generation) return false
+      if (pending.value) savePending(null)
+      title.value = ''
+      return true
     }, 'Не вдалося створити завдання. Повторіть спробу.')
   }
 
   async function repair(item) {
     return run(async (repo, version) => {
-      await repo.ensureOccurrence(item.id)
+      await repo.ensureOccurrence(item.id, pending.value?.id === item.id ? pending.value.day : null)
       await refresh(repo, version)
     }, 'Не вдалося відновити появу завдання.')
   }

@@ -1,0 +1,217 @@
+<script setup>
+import { computed, nextTick, ref, watch } from 'vue'
+import AuthAlert from './auth/AuthAlert.vue'
+import AppSpinner from './ui/AppSpinner.vue'
+import PlannerCalendarButton from './PlannerCalendarButton.vue'
+import { formatCalendarDay } from '../lib/planner.js'
+
+const title = defineModel('title', { type: String, required: true })
+const props = defineProps({
+  ready: Boolean,
+  busy: Boolean,
+  pending: { type: Object, default: null },
+  error: { type: String, default: '' },
+  createTask: { type: Function, required: true },
+})
+
+const weekdays = [
+  ['Пн', 'Понеділок'], ['Вт', 'Вівторок'], ['Ср', 'Середа'], ['Чт', 'Четвер'],
+  ['Пт', 'П’ятниця'], ['Сб', 'Субота'], ['Нд', 'Неділя'],
+]
+const executionTypes = [
+  ['binary', 'Так / Ні'], ['quantity', 'Кількість'], ['duration', 'Час'],
+]
+const dialog = ref(null)
+const advanced = ref(null)
+const submitButton = ref(null)
+const day = ref('')
+const days = ref([])
+const executionType = ref('binary')
+const minimum = ref('')
+const maximum = ref('')
+const attempted = ref(false)
+const shownDay = computed({
+  get: () => props.pending ? (props.pending.day ?? '') : day.value,
+  set: value => { day.value = value },
+})
+const previewOnly = computed(() => days.value.length > 0 || executionType.value !== 'binary')
+const blocked = computed(() => props.busy || !props.ready || previewOnly.value)
+
+watch(executionType, () => {
+  minimum.value = ''
+  maximum.value = ''
+})
+
+function resetAdvanced() {
+  days.value = []
+  executionType.value = 'binary'
+  minimum.value = ''
+  maximum.value = ''
+}
+
+async function returnToOnce() {
+  resetAdvanced()
+  await nextTick()
+  submitButton.value?.focus()
+}
+
+async function open() {
+  if (!props.ready || props.busy || dialog.value.open) return
+  title.value = props.pending?.title ?? ''
+  day.value = ''
+  attempted.value = false
+  resetAdvanced()
+  advanced.value.open = false
+  await nextTick()
+  if (!props.ready || props.busy || !dialog.value || dialog.value.open) return
+  dialog.value.showModal()
+}
+
+function close() {
+  if (!props.busy) dialog.value.close()
+}
+
+async function submit() {
+  if (blocked.value) return
+  attempted.value = true
+  if (await props.createTask(shownDay.value)) {
+    await nextTick()
+    dialog.value?.close()
+  }
+}
+
+watch(() => props.ready, ready => {
+  if (!ready) dialog.value?.close()
+})
+</script>
+
+<template>
+  <div class="space-y-2">
+    <button
+      type="button" aria-haspopup="dialog" :disabled="busy || !ready"
+      class="rounded-lg bg-blue-600 px-4 py-3 font-medium text-white disabled:opacity-50"
+      @click="open"
+    >{{ pending ? 'Повторити створення' : '+ Створити завдання' }}</button>
+    <p v-if="pending" class="text-sm text-amber-800">
+      Створення «{{ pending.title }}» ще не підтверджено. Повторна спроба використає те саме завдання.
+    </p>
+
+    <dialog
+      ref="dialog" aria-labelledby="create-task-heading"
+      class="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-[920px] overflow-y-auto rounded-[20px] border border-slate-200 bg-white p-4 text-slate-900 shadow-xl backdrop:bg-slate-900/50 sm:p-5"
+      @cancel.prevent="close"
+    >
+      <div class="flex items-center justify-between gap-3">
+        <h2 id="create-task-heading" class="text-2xl font-semibold sm:text-3xl">Нове завдання</h2>
+        <button
+          type="button" aria-label="Закрити діалог"
+          class="h-11 w-11 shrink-0 rounded-lg text-2xl leading-none text-slate-500 hover:bg-slate-100 disabled:opacity-50"
+          :disabled="busy" @click="close"
+        >×</button>
+      </div>
+      <form class="mt-3 space-y-4" @submit.prevent="submit">
+        <AuthAlert v-if="error && (attempted || pending)" :message="error" />
+        <div>
+          <label for="task-title" class="mb-3 block text-sm font-medium text-slate-600">Назва завдання</label>
+          <input
+            id="task-title" v-model="title" type="text" autocomplete="off" placeholder="Що потрібно зробити?"
+            required :readonly="busy || Boolean(pending)" autofocus
+            class="block min-h-[60px] w-full rounded-[10px] border border-slate-200 px-4 placeholder:text-slate-500"
+          />
+        </div>
+        <div>
+          <p class="mb-3 text-sm font-medium text-slate-600">Дата</p>
+          <PlannerCalendarButton
+            v-model="shownDay" label="Дата нового завдання" wide clearable :disabled="busy || Boolean(pending)"
+          >
+            <svg class="h-5 w-5 shrink-0 text-slate-900" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <rect x="4" y="5" width="16" height="16" rx="2" />
+              <path d="M4 10h16M8 3v4m8-4v4" stroke-linecap="round" />
+            </svg>
+            <time v-if="shownDay" :datetime="shownDay">{{ formatCalendarDay(shownDay, true) }}</time>
+            <span v-else>Обрати дату</span>
+          </PlannerCalendarButton>
+        </div>
+
+        <details ref="advanced" class="group border-t border-slate-200 pt-4">
+          <summary class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 font-semibold [&::-webkit-details-marker]:hidden">
+            Розширені налаштування
+            <svg class="h-5 w-5 shrink-0 -rotate-90 group-open:rotate-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </summary>
+          <div class="space-y-4 pt-2">
+            <fieldset :disabled="busy || Boolean(pending)">
+              <legend class="mb-3 text-sm font-medium text-slate-600">Дні виконання</legend>
+              <div class="grid grid-cols-7 gap-1 sm:gap-1.5">
+                <label v-for="[short, weekday] in weekdays" :key="weekday">
+                  <input v-model="days" type="checkbox" :value="weekday" :aria-label="weekday" class="peer sr-only" />
+                  <span aria-hidden="true" class="flex min-h-11 cursor-pointer items-center justify-center rounded-[10px] bg-slate-100 text-sm text-slate-600 hover:bg-slate-200 peer-checked:bg-slate-500 peer-checked:font-medium peer-checked:text-white peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-slate-500 peer-disabled:cursor-not-allowed peer-disabled:opacity-50">
+                    {{ short }}
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+            <fieldset :disabled="busy || Boolean(pending)">
+              <legend class="mb-3 text-sm font-medium text-slate-600">Тип виконання</legend>
+              <div class="grid grid-cols-3 gap-2 sm:gap-2.5">
+                <label v-for="[value, label] in executionTypes" :key="value">
+                  <input v-model="executionType" type="radio" name="task-execution-type" :value="value" class="peer sr-only" />
+                  <span class="flex min-h-11 cursor-pointer items-center justify-center rounded-[10px] border border-slate-200 px-1 text-center text-sm hover:bg-slate-50 peer-checked:border-slate-300 peer-checked:bg-slate-100 peer-checked:font-semibold peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-slate-500 peer-disabled:cursor-not-allowed peer-disabled:opacity-50">
+                    {{ label }}
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+            <fieldset v-if="executionType !== 'binary'" class="grid grid-cols-2 gap-3 sm:gap-4" :disabled="busy || Boolean(pending)">
+              <div class="min-w-0">
+                <label for="task-minimum" class="mb-1 block text-sm font-medium text-slate-600">Мінімум</label>
+                <div class="relative">
+                  <input
+                    id="task-minimum" v-model="minimum" type="number" min="0" inputmode="numeric"
+                    :aria-describedby="executionType === 'duration' ? 'task-minimum-unit' : undefined"
+                    class="block min-h-[50px] w-full min-w-0 rounded-[10px] border border-slate-200 px-3"
+                    :class="{ 'pr-12': executionType === 'duration' }"
+                  />
+                  <span v-if="executionType === 'duration'" id="task-minimum-unit"
+                    class="pointer-events-none absolute inset-y-0 right-3 flex items-center text-sm text-slate-600"
+                  >хв</span>
+                </div>
+              </div>
+              <div class="min-w-0">
+                <label for="task-maximum" class="mb-1 block text-sm font-medium text-slate-600">Максимум</label>
+                <div class="relative">
+                  <input
+                    id="task-maximum" v-model="maximum" type="number" min="0" inputmode="numeric"
+                    :aria-describedby="executionType === 'duration' ? 'task-maximum-unit' : undefined"
+                    class="block min-h-[50px] w-full min-w-0 rounded-[10px] border border-slate-200 px-3"
+                    :class="{ 'pr-12': executionType === 'duration' }"
+                  />
+                  <span v-if="executionType === 'duration'" id="task-maximum-unit"
+                    class="pointer-events-none absolute inset-y-0 right-3 flex items-center text-sm text-slate-600"
+                  >хв</span>
+                </div>
+              </div>
+            </fieldset>
+          </div>
+        </details>
+
+        <div v-if="previewOnly">
+          <p role="status" class="text-sm text-amber-800">
+            Дні виконання та типи «Кількість» і «Час» поки не зберігаються. Створити можна лише разове завдання «Так / Ні».
+          </p>
+          <button
+            type="button" class="min-h-11 text-sm text-blue-700 underline" :disabled="busy"
+            @click="returnToOnce"
+          >Повернутися до разового «Так / Ні»</button>
+        </div>
+        <p v-if="busy" role="status" class="flex items-center gap-2"><AppSpinner /> Зберігаємо…</p>
+        <button
+          ref="submitButton" type="submit"
+          class="min-h-[58px] w-full rounded-[10px] bg-slate-600 px-4 py-3 font-semibold text-white enabled:hover:bg-slate-700 disabled:opacity-50"
+          :disabled="blocked"
+        >{{ pending ? 'Повторити створення' : 'Створити завдання' }}</button>
+      </form>
+    </dialog>
+  </div>
+</template>

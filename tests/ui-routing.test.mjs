@@ -4,6 +4,7 @@ import test from 'node:test'
 import { compile, createSSRApp, h } from 'vue'
 import { parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
+import { formatCalendarDay } from '../src/lib/planner.js'
 import { authMock, deferred, flush, location, mountView, routerWith, storeWith } from './auth-test-utils.mjs'
 
 const authComponents = {
@@ -103,9 +104,14 @@ test('Dashboard, Planner and Settings render distinct content after normal navig
   }
   views.PlannerView.setup = () => ({
     error: '', busy: false, ready: true, pending: null, title: '', selectedDay: '2026-12-02',
-    undated: [], selected: [], reload() {}, create() {},
+    undated: [], selected: [], formatCalendarDay, reload() {}, create() {}, moveDay() {},
   })
-  views.PlannerView.components = { ...authComponents, FormField: () => h('input'), PlannerTaskDate: () => h('button') }
+  views.PlannerView.components = {
+    ...authComponents,
+    PlannerCreateTaskDialog: () => h('button'),
+    PlannerCalendarButton: (_, { slots }) => h('button', slots.default()),
+    PlannerTaskDate: () => h('button'),
+  }
   const router = await routerWith(auth, views)
   const renderShell = await mountShell(t, auth, router)
 
