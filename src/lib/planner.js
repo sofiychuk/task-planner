@@ -34,6 +34,16 @@ export function duplicateTaskDraft(item) {
   return { title: `${item.title} (копія)`, day: '' }
 }
 
+export async function recoveryDraftId(account, draftId) {
+  // A versioned namespace gives both tabs the same UUID without a storage lock.
+  const name = JSON.stringify(['planner-draft-recovery-v1', account.toLowerCase(), draftId.toLowerCase()])
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(name)), 0, 16)
+  bytes[6] = (bytes[6] & 0x0f) | 0x80 // application-defined UUID v8
+  bytes[8] = (bytes[8] & 0x3f) | 0x80 // RFC variant
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
 async function checked(query) {
   const { data, error } = await query
   if (error) throw error

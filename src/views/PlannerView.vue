@@ -13,6 +13,7 @@ import { useAuthStore } from '../stores/auth'
 
 const {
   title, selectedDay, items, undated, selected, archived, error, busy, ready, needsReload, pending, completion,
+  postponedDrafts, postponeDraft, resumeDraft, discardDraft,
   draftNeedsRecovery, reload, create, recoverDraft, repair, assign, rename, archive, restore, remove,
   complete, undo, cancelCompletion,
 } = usePlanner({ auth: useAuthStore(), client: getSupabase() })
@@ -77,8 +78,9 @@ function moveDay(offset) {
 
     <PlannerCreateTaskDialog
       ref="createDialog" v-model:title="title" :ready="ready" :busy="busy" :disabled="needsReload"
-      :pending="pending" :draft-needs-recovery="draftNeedsRecovery" :error="error"
+      :pending="pending" :postponed-drafts="postponedDrafts" :draft-needs-recovery="draftNeedsRecovery" :error="error"
       :create-task="create" :recover-draft="recoverDraft"
+      :postpone-draft="postponeDraft" :resume-draft="resumeDraft" :discard-draft="discardDraft"
     />
 
     <PlannerCompletionDialog

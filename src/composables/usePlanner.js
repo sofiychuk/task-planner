@@ -1,5 +1,5 @@
 import { computed, onScopeDispose, ref, watch } from 'vue'
-import { completionChoices, createPlannerRepository, isCalendarDay } from '../lib/planner.js'
+import { completionChoices, createPlannerRepository, isCalendarDay, recoveryDraftId } from '../lib/planner.js'
 
 const applied = result => result === 'applied' || result === 'unchanged'
 const refreshError = 'Не вдалося оновити список. Оновіть його перед наступною дією.'
@@ -15,13 +15,13 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
   const ready = ref(false)
   const needsReload = ref(false)
   const pending = ref(null)
+  const postponedDrafts = ref([])
   const draftNeedsRecovery = ref(false)
   const completion = ref(null)
   let completionAttempt
   let generation = 0
   let repository
   let storageKey
-  let pendingKey
   onScopeDispose(() => { generation += 1; repository = null })
 
   const active = computed(() => items.value.filter(item => !item.archived_at))
@@ -30,18 +30,33 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
   const archived = computed(() => items.value.filter(item => item.archived_at)
     .sort((a, b) => Date.parse(b.archived_at) - Date.parse(a.archived_at)))
 
-  function readPending() {
+  function draftEntries() {
     const keys = Array.from({ length: storage.length ?? 0 }, (_, i) => storage.key(i))
       .filter(key => key?.startsWith(`${storageKey}:`))
     const drafts = []
-    for (const key of [...keys, storageKey]) {
-      const saved = JSON.parse(storage.getItem(key) ?? 'null')
-      if (saved && typeof saved.id === 'string' && typeof saved.title === 'string') drafts.push({ key, saved })
+    for (const key of [...keys.sort(), storageKey]) {
+      const raw = storage.getItem(key)
+      try {
+        const saved = JSON.parse(raw ?? 'null')
+        if (saved && typeof saved.id === 'string' && typeof saved.title === 'string') drafts.push({ key, saved })
+      } catch {
+        // Leave a malformed slot untouched; it must not block other drafts.
+      }
     }
-    const replaced = new Set(drafts.flatMap(({ saved }) => replacedIds(saved)))
-    const next = drafts.find(({ saved }) => !replaced.has(saved.id))
-    pendingKey = next?.key
-    return next?.saved ?? null
+    return drafts
+  }
+
+  function readDrafts() {
+    const entries = draftEntries()
+    const replaced = new Set(entries.flatMap(({ saved }) => replacedIds(saved)))
+    const byId = new Map()
+    for (const entry of entries) {
+      const { key, saved: { id } } = entry
+      if (!replaced.has(id) && (!byId.has(id) || key === `${storageKey}:${id}`)) byId.set(id, entry)
+    }
+    const current = [...byId.values()]
+    postponedDrafts.value = current.filter(({ saved }) => saved.postponed).map(({ saved }) => saved)
+    return current
   }
 
   function replacedIds(draft) {
@@ -50,30 +65,69 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
       : []
   }
 
-  function persistDraft(draft) {
-    // Manual recovery replaces the same draft slot before any network write.
-    // Independent drafts still use distinct slots.
-    const key = pendingKey ?? `${storageKey}:${draft.id}`
-    storage.setItem(key, JSON.stringify(draft))
-    pendingKey = key
+  function setPending(draft) {
     pending.value = draft
+    draftNeedsRecovery.value = false
+    title.value = draft?.title ?? ''
+  }
+
+  function persistDraft(draft) {
+    storage.setItem(`${storageKey}:${draft.id}`, JSON.stringify(draft))
+    setPending(draft)
+  }
+
+  function deleteStoredDraft(draft) {
+    const ancestors = new Set(replacedIds(draft))
+    const entries = draftEntries()
+    const canonicalKey = `${storageKey}:${draft.id}`
+    // The replacement suppresses older copies until they are removed.
+    for (const { key, saved } of entries) {
+      if (ancestors.has(saved.id)) storage.removeItem(key)
+    }
+    for (const { key, saved } of entries) {
+      if (saved.id === draft.id && key !== canonicalKey) storage.removeItem(key)
+    }
+    if (entries.some(({ key, saved }) => key === canonicalKey && saved.id === draft.id)) storage.removeItem(canonicalKey)
   }
 
   function clearDraft(draft) {
-    const ids = [draft.id, ...replacedIds(draft)]
-    for (const key of new Set([pendingKey, storageKey, ...ids.map(id => `${storageKey}:${id}`)])) {
-      if (!key) continue
-      try {
-        if (ids.includes(JSON.parse(storage.getItem(key) ?? 'null')?.id)) storage.removeItem(key)
-      } catch {
-        // A later load can reconcile a leftover draft by UUID.
-      }
+    try {
+      deleteStoredDraft(draft)
+      readDrafts()
+    } catch {
+      // A later load can reconcile a leftover draft by UUID.
     }
-    pendingKey = undefined
-    pending.value = null
-    draftNeedsRecovery.value = false
-    title.value = ''
+    setPending(null)
   }
+
+  function manageDraft(id, action) {
+    if (!id || !repository || busy.value || (action === 'resume' && pending.value)) return false
+    error.value = ''
+    try {
+      const entry = readDrafts().find(({ saved }) => saved.id === id)
+      if (!entry || (action === 'postpone' && pending.value?.id !== id)
+          || (action === 'resume' && !entry.saved.postponed)) {
+        if (pending.value?.id === id && !entry) setPending(null)
+        return false
+      }
+      if (action === 'discard') deleteStoredDraft(entry.saved)
+      else {
+        const updated = { ...entry.saved, postponed: action === 'postpone' }
+        if (action === 'resume') persistDraft(updated)
+        else storage.setItem(`${storageKey}:${id}`, JSON.stringify(updated))
+      }
+      if (action !== 'resume' && pending.value?.id === id) setPending(null)
+      readDrafts()
+      return true
+    } catch {
+      error.value = 'Не вдалося змінити збережену чернетку в цьому браузері.'
+      return false
+    }
+  }
+
+  const postponeDraft = () => manageDraft(pending.value?.id, 'postpone')
+  const resumeDraft = id => manageDraft(id, 'resume')
+  const discardDraft = id => manageDraft(id, 'discard')
 
   async function refresh(repo, version) {
     const result = await repo.load()
@@ -117,16 +171,13 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
 
   function reload() {
     return run(async (repo, version) => {
-      if (!pending.value) {
-        try {
-          const saved = readPending()
-          if (saved) {
-            pending.value = saved
-            title.value = saved.title
-          }
-        } catch {
-          error.value = 'Не вдалося прочитати збережену чернетку.'
+      try {
+        const drafts = readDrafts().filter(({ saved }) => !saved.postponed)
+        if (!drafts.some(({ saved }) => saved.id === pending.value?.id) && (pending.value || drafts.length)) {
+          setPending(drafts[0]?.saved ?? null)
         }
+      } catch {
+        error.value = 'Не вдалося прочитати збережену чернетку.'
       }
       return refresh(repo, version)
     }, refreshError, { loading: true })
@@ -138,15 +189,31 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
       if (recover) {
         if (!draft || !draftNeedsRecovery.value) return false
         const original = draft
-        draft = {
-          id: crypto.randomUUID(), title: original.title, day: original.day ?? null, protocol: draftProtocol,
-          replacedIds: [...replacedIds(original), original.id],
+        const id = await recoveryDraftId(auth.user.id, original.id)
+        if (version !== generation) return false
+        const drafts = readDrafts()
+        const replacement = drafts.find(({ saved }) => saved.id === id)?.saved
+        const source = drafts.find(({ saved }) => saved.id === original.id)?.saved
+        if (replacement?.postponed || (!replacement && (!source || source.postponed))) {
+          setPending(null)
+          throw new Error('Чернетку вже змінено в іншій вкладці. Оновіть список.')
         }
-        persistDraft(draft)
-        draftNeedsRecovery.value = false
+        if (replacement) setPending(replacement)
+        else persistDraft({
+          id, title: source.title, day: source.day ?? null, protocol: draftProtocol,
+          replacedIds: [...replacedIds(source), source.id],
+        })
+        draft = pending.value
       } else if (draftNeedsRecovery.value) {
         return false
-      } else if (!draft) {
+      } else if (draft) {
+        const latest = readDrafts().find(({ saved }) => saved.id === draft.id)?.saved
+        if (!latest || latest.postponed) {
+          setPending(null)
+          throw new Error('Чернетку вже змінено в іншій вкладці. Оновіть список.')
+        }
+        draft = latest
+      } else {
         const text = title.value.trim()
         if (!text) throw new Error('Введіть назву завдання.')
         if (day && !isCalendarDay(day)) throw new Error('Оберіть коректну дату.')
@@ -276,7 +343,7 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
     selectedDay.value = ''
     title.value = ''
     pending.value = null
-    pendingKey = undefined
+    postponedDrafts.value = []
     draftNeedsRecovery.value = false
     cancelCompletion()
     busy.value = false
@@ -291,6 +358,7 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
 
   return {
     title, selectedDay, items, undated, selected, archived, error, busy, ready, needsReload, pending, completion,
+    postponedDrafts, postponeDraft, resumeDraft, discardDraft,
     draftNeedsRecovery, reload, create, recoverDraft, repair, rename, assign, archive, restore, remove,
     complete, undo, cancelCompletion,
   }

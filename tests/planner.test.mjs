@@ -6,7 +6,7 @@ import { parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
 import { createClient } from '@supabase/supabase-js'
 import { usePlanner } from '../src/composables/usePlanner.js'
-import { completionChoices, createPlannerRepository, duplicateTaskDraft, formatCalendarDay, isCalendarDay, stepCalendarDay } from '../src/lib/planner.js'
+import { completionChoices, createPlannerRepository, duplicateTaskDraft, formatCalendarDay, isCalendarDay, recoveryDraftId, stepCalendarDay } from '../src/lib/planner.js'
 import { deferred, flush, mountSfc, mountView } from './auth-test-utils.mjs'
 import { memoryStorage, plannerDatabase } from './planner-test-utils.mjs'
 
@@ -166,15 +166,18 @@ test('dialog resets on open, blocks advanced settings and preserves input when s
   const title = ref('Previous draft')
   let success = false
   let recoveries = 0
+  const managed = []
   const submissions = []
   const props = reactive({
     ready: true, busy: false, pending: null,
     createTask: async day => { submissions.push({ title: title.value, day }); return success },
     recoverDraft: async () => { recoveries += 1; return true },
+    postponeDraft: () => { managed.push('postpone'); return true },
+    discardDraft: id => { managed.push(id); return true },
   })
   const { state, unmount } = await mountSfc('../src/components/PlannerCreateTaskDialog.vue', {}, [
     'dialog', 'advanced', 'day', 'days', 'executionType', 'minimum', 'maximum',
-    'open', 'submit', 'returnToOnce', 'shownDay',
+    'open', 'submit', 'returnToOnce', 'shownDay', 'managePending',
   ], { defineModel: () => title, defineProps: () => props, defineExpose() {} })
   state.dialog.value = { open: false, showModal() { this.open = true }, close() { this.open = false } }
   state.advanced.value = { open: true }
@@ -224,12 +227,19 @@ test('dialog resets on open, blocks advanced settings and preserves input when s
   assert.equal(title.value, 'Оригінал (копія)')
   assert.equal(state.shownDay.value, '')
   assert.equal(submissions.length, 3, 'Opening a duplicate does not write')
-  props.pending = { title: 'Legacy', day: null }
+  props.pending = { id: 'legacy', title: 'Legacy', day: null }
   props.draftNeedsRecovery = true
   assert.equal(recoveries, 0)
   await state.submit()
   assert.equal(recoveries, 1)
   assert.equal(submissions.length, 3, 'Manual recovery must not use the ordinary retry')
+  await state.open()
+  state.managePending('postpone')
+  assert.equal(state.dialog.value.open, false)
+  await state.open()
+  state.managePending('discard')
+  assert.equal(state.dialog.value.open, false)
+  assert.deepEqual(managed, ['postpone', 'legacy'])
   unmount()
 })
 
@@ -379,7 +389,8 @@ test('actual PlannerView script/template renders selected task and persisted che
   async function mount() {
     const view = await mountView('PlannerView', reactive({ user: { id: 'A' } }), [
       'title', 'selectedDay', 'undated', 'selected', 'archived', 'error', 'busy', 'ready', 'pending', 'needsReload',
-      'draftNeedsRecovery', 'reload', 'create', 'recoverDraft', 'repair', 'assign', 'rename', 'archive', 'restore',
+      'draftNeedsRecovery', 'postponedDrafts', 'postponeDraft', 'resumeDraft', 'discardDraft',
+      'reload', 'create', 'recoverDraft', 'repair', 'assign', 'rename', 'archive', 'restore',
       'remove', 'complete', 'cancelCompletion',
       'completion', 'handleCompletion', 'moveDay', 'formatCalendarDay', 'blocked', 'createDialog',
       'deleteDialog', 'deleteTarget', 'showArchive', 'duplicate', 'askDelete', 'cancelDelete', 'confirmDelete',
@@ -757,6 +768,135 @@ test('missing legacy draft never recreates its UUID; only explicit recovery writ
   assert.deepEqual(db.rows.tasks.map(row => row.id), [replacement.id])
   assert.equal(db.rows.task_occurrences[0].planned_day, draft.day)
   assert.equal(storage.length, 0)
+})
+
+test('two tabs explicitly recover the same legacy draft with one UUID', async t => {
+  const db = plannerDatabase()
+  const storage = memoryStorage()
+  const id = crypto.randomUUID()
+  storage.setItem('planner:pending:A', JSON.stringify({ id, title: 'Legacy', day: '2026-12-01' }))
+  const [a, b] = await Promise.all([page(db, storage), page(db, storage)])
+  t.after(a.stop); t.after(b.stop)
+  assert.deepEqual(await Promise.all([a.state.create(), b.state.create()]), [false, false])
+  const gate = deferred()
+  db.hold('create', gate.promise)
+  // Let one tab create while the other still has an outstanding request.
+  const first = a.state.recoverDraft()
+  const second = b.state.recoverDraft()
+  try {
+    await Promise.race([first, second])
+  } finally {
+    gate.resolve()
+  }
+  assert.deepEqual(await Promise.all([first, second]), [true, true])
+  const requests = db.calls.filter(call => call.action === 'create').map(call => call.args.p_task_id)
+  assert.equal(requests.length, 2)
+  assert.equal(requests[0], requests[1])
+  assert.match(requests[0], /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.notEqual(requests[0], id)
+  assert.notEqual(requests[0], await recoveryDraftId('B', id))
+  assert.deepEqual(db.rows.tasks.map(task => task.id), [requests[0]])
+  assert.equal(db.rows.task_occurrences.length, 1)
+  assert.equal(storage.length, 0)
+})
+
+test('lost recovery response and refresh failure preserve the same UUID across remount and account changes', async t => {
+  const db = plannerDatabase()
+  const storage = memoryStorage()
+  const original = { id: crypto.randomUUID(), title: 'A only', day: null }
+  storage.setItem('planner:pending:A', JSON.stringify(original))
+  const a = await page(db, storage)
+  t.after(a.stop)
+  assert.equal(await a.state.create(), false)
+  db.fail('create', true)
+  db.fail('load')
+  assert.equal(await a.state.recoverDraft(), false)
+  const id = a.state.pending.value.id
+  assert.deepEqual(db.rows.tasks.map(task => task.id), [id])
+  a.stop()
+
+  const auth = reactive({ user: { id: 'B' } })
+  const next = await page(db, storage, auth)
+  t.after(next.stop)
+  assert.equal(next.state.pending.value, null)
+  assert.equal(next.state.postponedDrafts.value.length, 0)
+  db.fail('load')
+  auth.user = { id: 'A' }
+  await flush()
+  assert.equal(next.state.pending.value.id, id)
+  assert.equal(await next.state.reload(), true)
+  assert.equal(next.state.pending.value, null)
+  assert.equal(db.calls.filter(call => call.action === 'create').length, 1)
+  assert.equal(storage.length, 0)
+})
+
+test('switching accounts while deriving a recovery UUID cannot persist or send the old account’s draft', async t => {
+  const db = plannerDatabase()
+  const storage = memoryStorage()
+  const draft = { id: crypto.randomUUID(), title: 'A only', day: null }
+  storage.setItem('planner:pending:A', JSON.stringify(draft))
+  const { state, auth, stop } = await page(db, storage)
+  t.after(stop)
+  assert.equal(await state.create(), false)
+  const recovery = state.recoverDraft()
+  auth.user = { id: 'B' }
+  assert.equal(await recovery, false)
+  assert.equal(state.pending.value, null)
+  assert.equal(db.calls.some(call => call.action === 'create'), false)
+  assert.equal(storage.length, 1)
+  assert.deepEqual(JSON.parse(storage.getItem('planner:pending:A')), draft)
+})
+
+test('postpone and resume an incompatible draft locally without blocking a new task; discard leaves DB intact', async t => {
+  const db = plannerDatabase()
+  const storage = memoryStorage()
+  const draft = { id: 'mixed', title: 'Historical draft', day: '2026-12-01' }
+  const key = 'planner:pending:A'
+  storage.setItem(key, JSON.stringify(draft))
+  storage.setItem(`${key}:${draft.id}`, JSON.stringify(draft))
+  await createPlannerRepository(db.client, 'A').create({ id: draft.id, title: 'Historical task' })
+  db.rows.task_occurrences[0].metric = 'count'
+  const [a, stale] = await Promise.all([page(db, storage), page(db, storage)])
+  t.after(a.stop); t.after(stale.stop)
+  assert.equal(await a.state.create(), false)
+  assert.match(a.state.error.value, /Історію не змінено/)
+  const before = db.calls.length
+  assert.equal(a.state.postponeDraft(), true)
+  assert.equal(a.state.pending.value, null)
+  assert.equal(a.state.postponedDrafts.value[0].id, draft.id)
+  assert.equal(await stale.state.create(), false, 'A stale tab must not submit a postponed draft')
+  assert.equal(db.calls.length, before)
+
+  const auth = reactive({ user: { id: 'A' } })
+  const next = await page(db, storage, auth)
+  t.after(next.stop)
+  const p = next.state
+  assert.equal(p.pending.value, null)
+  assert.equal(p.postponedDrafts.value[0].day, draft.day)
+  p.title.value = 'Unrelated'
+  assert.equal(await p.create(), true)
+  assert.equal(p.postponedDrafts.value.length, 1)
+  auth.user = { id: 'B' }
+  await flush()
+  assert.deepEqual(p.postponedDrafts.value, [])
+  assert.equal(p.discardDraft(draft.id), false)
+  auth.user = { id: 'A' }
+  await flush()
+
+  const unchanged = structuredClone(db.rows)
+  const localOnly = db.calls.length
+  assert.equal(p.resumeDraft(draft.id), true)
+  assert.equal(p.pending.value.id, draft.id)
+  assert.equal(p.title.value, draft.title)
+  assert.equal(p.postponeDraft(), true)
+  assert.equal(p.discardDraft(draft.id), true)
+  assert.equal(p.postponedDrafts.value.length, 0)
+  assert.equal(storage.length, 0, 'Discard removes both legacy copies')
+  assert.equal(db.calls.length, localOnly)
+  assert.deepEqual(db.rows, unchanged)
+  await p.reload()
+  assert.equal(p.pending.value, null)
+  assert.equal(p.postponedDrafts.value.length, 0)
 })
 
 test('an unavailable create under a mismatched JWT preserves the account draft and retries its UUID', async t => {

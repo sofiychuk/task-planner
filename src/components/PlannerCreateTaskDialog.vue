@@ -11,10 +11,14 @@ const props = defineProps({
   busy: Boolean,
   disabled: Boolean,
   pending: { type: Object, default: null },
+  postponedDrafts: { type: Array, default: () => [] },
   draftNeedsRecovery: Boolean,
   error: { type: String, default: '' },
   createTask: { type: Function, required: true },
   recoverDraft: { type: Function, required: true },
+  postponeDraft: { type: Function, required: true },
+  resumeDraft: { type: Function, required: true },
+  discardDraft: { type: Function, required: true },
 })
 
 const weekdays = [
@@ -74,6 +78,13 @@ function close() {
   if (!props.busy) dialog.value.close()
 }
 
+function managePending(action) {
+  const draft = props.pending
+  if (!draft || props.busy) return
+  const changed = action === 'postpone' ? props.postponeDraft() : props.discardDraft(draft.id)
+  if (changed) close()
+}
+
 async function submit() {
   if (blocked.value) return
   attempted.value = true
@@ -104,6 +115,20 @@ defineExpose({ open })
     <p v-else-if="pending" class="text-sm text-amber-800">
       Створення «{{ pending.title }}» ще не підтверджено. Повторна спроба використає те саме завдання.
     </p>
+    <div v-if="pending" class="flex flex-wrap gap-3">
+      <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="busy" @click="managePending('postpone')">Відкласти чернетку</button>
+      <button type="button" class="text-red-700 underline disabled:opacity-50" :disabled="busy" @click="managePending('discard')">Видалити лише чернетку</button>
+    </div>
+    <section v-if="postponedDrafts.length" aria-label="Відкладені чернетки" class="space-y-1 text-sm">
+      <h2 class="font-medium">Відкладені чернетки</h2>
+      <ul class="space-y-1">
+        <li v-for="draft in postponedDrafts" :key="draft.id" class="flex flex-wrap gap-x-3">
+          <span>{{ draft.title }}</span>
+          <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="busy || Boolean(pending)" @click="resumeDraft(draft.id)">Повернути до створення</button>
+          <button type="button" class="text-red-700 underline disabled:opacity-50" :disabled="busy" @click="discardDraft(draft.id)">Видалити лише чернетку</button>
+        </li>
+      </ul>
+    </section>
 
     <dialog
       ref="dialog" aria-labelledby="create-task-heading"
@@ -223,6 +248,10 @@ defineExpose({ open })
           class="min-h-[58px] w-full rounded-[10px] bg-slate-600 px-4 py-3 font-semibold text-white enabled:hover:bg-slate-700 disabled:opacity-50"
           :disabled="blocked"
         >{{ draftNeedsRecovery ? 'Зберегти як нове завдання' : pending ? 'Повторити створення' : 'Створити завдання' }}</button>
+        <div v-if="pending" class="flex flex-wrap gap-3">
+          <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="busy" @click="managePending('postpone')">Відкласти чернетку</button>
+          <button type="button" class="text-red-700 underline disabled:opacity-50" :disabled="busy" @click="managePending('discard')">Видалити лише чернетку</button>
+        </div>
       </form>
     </dialog>
   </div>

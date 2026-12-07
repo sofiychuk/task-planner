@@ -106,6 +106,7 @@ test('Dashboard, Planner and Settings render distinct content after normal navig
     error: '', busy: false, ready: true, pending: null, title: '', selectedDay: '2026-12-02',
     undated: [], selected: [], archived: [], needsReload: false, blocked: false,
     draftNeedsRecovery: false, recoverDraft() {},
+    postponedDrafts: [], postponeDraft() {}, resumeDraft() {}, discardDraft() {},
     completion: null, showArchive: false, deleteTarget: null,
     formatCalendarDay, reload() {}, create() {}, moveDay() {}, cancelDelete() {}, confirmDelete() {},
   })

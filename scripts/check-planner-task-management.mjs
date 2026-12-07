@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { setTimeout } from 'node:timers/promises'
+import { recoveryDraftId } from '../src/lib/planner.js'
 
 // Intentionally does not read .env.local or connect to Supabase. The supplied
 // PostgreSQL cluster must be disposable and the caller able to create a DB.
@@ -177,12 +178,18 @@ try {
   assert.equal((await find(dateEdges)).execution.logical_day, '0001-01-01')
   console.log('PASS: mixed snapshots blocked without rewriting, shared date limits, DST folds and gaps')
 
-  const id = randomUUID()
+  // Two tabs independently derive the same new ID for one deleted legacy draft.
+  const id = await recoveryDraftId(a, legacyDeleted)
+  const tabId = await recoveryDraftId(a, legacyDeleted)
+  assert.equal(tabId, id)
+  assert.notEqual(id, legacyDeleted)
+  assert.notEqual(id, await recoveryDraftId(b, legacyDeleted))
   const [firstCreate, secondCreate] = await Promise.all([
     write('create', id, { title: '  One task  ' }),
-    mutate(tab, a, 'create', id, { title: '  One task  ' }),
+    mutate(tab, a, 'create', tabId, { title: '  One task  ' }),
   ])
   assert.deepEqual([firstCreate, secondCreate].sort(), ['applied', 'unchanged'])
+  assert.equal(await find(legacyDeleted), undefined)
   const dates = (await admin.query(`
     select d::text as today, (d - 2)::text as past, (d - 5)::text as other, (d + 1)::text as future
       from (select (clock_timestamp() at time zone 'UTC')::date as d) as days
