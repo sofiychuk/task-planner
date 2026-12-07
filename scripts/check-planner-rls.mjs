@@ -5,8 +5,8 @@ import { Writable } from 'node:stream'
 import { parseEnv } from 'node:util'
 import { createClient } from '@supabase/supabase-js'
 
-const emailA = 'lighthollow.is+testv1@gmail.com'
-const emailB = 'lighthollow.is@gmail.com'
+const emailA = process.env.PLANNER_TEST_EMAIL_A
+const emailB = process.env.PLANNER_TEST_EMAIL_B
 
 class CheckError extends Error {}
 
@@ -49,9 +49,9 @@ function readConfig() {
   } catch {
     throw new CheckError('Некоректний VITE_SUPABASE_URL у .env.local.')
   }
-  const local = ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname)
-  check(endpoint.protocol === 'https:' || (local && endpoint.protocol === 'http:'),
-    'Для віддаленого входу до Supabase потрібен HTTPS.')
+  const local = ['127.0.0.1', '[::1]'].includes(endpoint.hostname)
+  check(local && ['http:', 'https:'].includes(endpoint.protocol),
+    'Цей сценарій дозволено запускати лише на ізольованій локальній Supabase (127.0.0.1 або [::1]).')
   return { url, key }
 }
 
@@ -99,14 +99,16 @@ async function signIn({ url, key }, email, label) {
 async function run() {
   check(process.stdin.isTTY && process.stdout.isTTY,
     'Запустіть сценарій в інтерактивному терміналі WebStorm без перенаправлення вводу або виводу.')
+  check(emailA && emailB && emailA !== emailB,
+    'Задайте PLANNER_TEST_EMAIL_A та PLANNER_TEST_EMAIL_B для двох локальних тестових акаунтів.')
   const config = readConfig()
   const a = await signIn(config, emailA, 'А')
   const b = await signIn(config, emailB, 'Б')
   check(a.owner !== b.owner, 'Потрібні два різні тестові акаунти.')
 
   const cleanup = []
-  const track = (account, table) => {
-    const record = { account, table, id: randomUUID(), inserted: false }
+  const track = account => {
+    const record = { account, id: randomUUID() }
     cleanup.push(record)
     return record
   }
@@ -116,34 +118,28 @@ async function run() {
   const checkInterrupted = () => check(!interrupted, 'Перевірку перервано.')
   process.on('SIGINT', interrupt)
 
-  async function insert(record, fields) {
+  const load = account => account.api.rpc('planner_load', { p_account: account.owner })
+  const mutate = (account, action, id, fields = {}) => account.api.rpc('planner_mutate', {
+    p_account: account.owner, p_action: action, p_task_id: id, ...fields,
+  })
+
+  async function create(record, title) {
     checkInterrupted()
-    const { error } = await record.account.api.from(record.table).insert({
-      id: record.id, user_id: record.account.owner, ...fields,
-    })
-    record.inserted = !error
+    const { data, error } = await mutate(record.account, 'create', record.id, { p_title: title })
     checkInterrupted()
-    return error
+    check(!error && data === 'applied', `Не вдалося створити тестове завдання${codeSuffix(error)}.`)
   }
 
   try {
-    const taskA = track(a, 'tasks')
-    const taskErrorA = await insert(taskA, { title: `RLS smoke test A ${taskA.id}`, kind: 'once' })
-    check(!taskErrorA, `А: не вдалося створити завдання${codeSuffix(taskErrorA)}.`)
-
-    const occurrence = track(a, 'task_occurrences')
-    const occurrenceError = await insert(occurrence, { task_id: taskA.id })
-    check(!occurrenceError, `А: не вдалося створити запис без дат${codeSuffix(occurrenceError)}.`)
-
-    const ownTask = await a.api.from('tasks').select('id, user_id, kind').eq('id', taskA.id).single()
-    check(!ownTask.error && ownTask.data?.id === taskA.id && ownTask.data.user_id === a.owner &&
-      ownTask.data.kind === 'once', `А: не вдалося прочитати власне завдання${codeSuffix(ownTask.error)}.`)
-    const ownOccurrence = await a.api.from('task_occurrences')
-      .select('id, user_id, task_id, original_day, planned_day, planned_time').eq('id', occurrence.id).single()
-    const row = ownOccurrence.data
-    check(!ownOccurrence.error && row?.id === occurrence.id && row.user_id === a.owner &&
-      row.task_id === taskA.id && row.original_day === null && row.planned_day === null &&
-      row.planned_time === null, `А: не вдалося підтвердити запис без дат${codeSuffix(ownOccurrence.error)}.`)
+    const taskA = track(a)
+    await create(taskA, `RLS smoke test A ${taskA.id}`)
+    const own = await load(a)
+    const item = own.data?.items.find(row => row.id === taskA.id)
+    check(!own.error && item?.user_id === a.owner && item.kind === 'once' &&
+      item.occurrence?.task_id === taskA.id && item.occurrence.planned_day === null &&
+      item.occurrence.original_day === null && item.snapshot_compatible === true &&
+      /^\d{4}-\d{2}-\d{2}$/.test(own.data.logical_day),
+    `А: не вдалося прочитати власне завдання без дати${codeSuffix(own.error)}.`)
     console.log('PASS: А створив і прочитав разове завдання та пов’язаний запис без дат.')
 
     checkInterrupted()
@@ -152,32 +148,44 @@ async function run() {
       `Б: очікувався порожній результат без помилки API${codeSuffix(hidden.error)}.`)
     console.log('PASS: Б не бачить завдання А за відомим ID.')
 
-    const taskB = track(b, 'tasks')
-    const taskErrorB = await insert(taskB, { title: `RLS smoke test B ${taskB.id}`, kind: 'once' })
-    check(!taskErrorB, `Б: не вдалося створити власне завдання${codeSuffix(taskErrorB)}.`)
-    const result = { task_kind: 'once', result_amount: 1, logical_day: new Date().toISOString().slice(0, 10) }
-    const ownExecution = track(b, 'task_executions')
-    const ownError = await insert(ownExecution, { ...result, task_id: taskB.id })
-    check(!ownError, `Б: не вдалося записати виконання для власного завдання${codeSuffix(ownError)}.`)
+    const taskB = track(b)
+    await create(taskB, `RLS smoke test B ${taskB.id}`)
+    const result = { p_version: '0', p_execution_id: randomUUID() }
+    const ownExecution = await mutate(b, 'complete', taskB.id, result)
+    check(!ownExecution.error && ownExecution.data === 'applied',
+      `Б: не вдалося записати виконання для власного завдання${codeSuffix(ownExecution.error)}.`)
     console.log('PASS: Б створив власне завдання й записав виконання.')
 
-    const foreignExecution = track(b, 'task_executions')
-    const foreignError = await insert(foreignExecution, { ...result, task_id: taskA.id })
-    check(foreignError?.code === '23503',
-      `Б: для чужого завдання очікувався код 23503${codeSuffix(foreignError)}.`)
-    console.log('PASS: база відхилила виконання для чужого завдання з кодом 23503.')
+    const foreignExecution = await mutate(b, 'complete', taskA.id, { ...result, p_execution_id: randomUUID() })
+    check(!foreignExecution.error && foreignExecution.data === 'unavailable',
+      `Б: чужий ID має бути недоступний${codeSuffix(foreignExecution.error)}.`)
+    console.log('PASS: RPC відхилив виконання для чужого завдання.')
+
+    const wrongAccount = await b.api.rpc('planner_mutate', {
+      p_account: a.owner, p_action: 'resume_create', p_task_id: taskA.id, p_version: '0',
+    })
+    check(!wrongAccount.error && wrongAccount.data === 'unavailable',
+      `Б: RPC має відхилити розбіжність акаунта${codeSuffix(wrongAccount.error)}.`)
+    const archive = await mutate(b, 'archive', taskB.id, { p_version: '1' })
+    check(!archive.error && archive.data === 'applied', `Б: не вдалося архівувати завдання${codeSuffix(archive.error)}.`)
+    const replay = await mutate(b, 'complete', taskB.id, result)
+    check(!replay.error && replay.data === 'unchanged',
+      `Б: повтор виконання в архіві має бути без змін${codeSuffix(replay.error)}.`)
+    console.log('PASS: розбіжність акаунтів відхилена, повтор виконання розпізнано після архівації.')
   } finally {
     const failures = []
     try {
-      for (const { account, table, id, inserted } of cleanup.reverse()) {
+      for (const { account, id } of cleanup.reverse()) {
         try {
-          const { data, error } = await account.api.from(table).delete()
-            .eq('id', id).eq('user_id', account.owner).select('id')
-          if (error || (inserted && (data?.length !== 1 || data[0].id !== id))) {
-            failures.push(`${table}/${id}`)
+          const current = await load(account)
+          if (current.error || !current.data) throw new CheckError('Не вдалося перечитати фікстуру.')
+          const item = current.data.items.find(row => row.id === id)
+          if (item) {
+            const result = await mutate(account, 'delete', id, { p_version: item.planner_version })
+            if (result.error || result.data !== 'applied') failures.push(id)
           }
         } catch {
-          failures.push(`${table}/${id}`)
+          failures.push(id)
         }
       }
     } finally {

@@ -1,25 +1,63 @@
 <script setup>
+import { computed, ref, watch } from 'vue'
 import AuthAlert from '../components/auth/AuthAlert.vue'
 import AppSpinner from '../components/ui/AppSpinner.vue'
 import PlannerCalendarButton from '../components/PlannerCalendarButton.vue'
+import PlannerCompletionDialog from '../components/PlannerCompletionDialog.vue'
 import PlannerCreateTaskDialog from '../components/PlannerCreateTaskDialog.vue'
-import PlannerTaskDate from '../components/PlannerTaskDate.vue'
+import PlannerTaskCard from '../components/PlannerTaskCard.vue'
 import { usePlanner } from '../composables/usePlanner.js'
-import { formatCalendarDay, stepCalendarDay } from '../lib/planner.js'
+import { duplicateTaskDraft, formatCalendarDay, stepCalendarDay } from '../lib/planner.js'
 import { getSupabase } from '../lib/supabase'
 import { useAuthStore } from '../stores/auth'
 
 const {
-  title, selectedDay, undated, selected, error, busy, ready, pending,
-  reload, create, repair, assign, complete,
+  title, selectedDay, items, undated, selected, archived, error, busy, ready, needsReload, pending, completion,
+  draftNeedsRecovery, reload, create, recoverDraft, repair, assign, rename, archive, restore, remove,
+  complete, undo, cancelCompletion,
 } = usePlanner({ auth: useAuthStore(), client: getSupabase() })
 
-function handleCompletion(event, item) {
-  // Native checkboxes toggle before the request. Keep the visible state tied
-  // to the persisted execution, including when the request fails.
-  event.target.checked = Boolean(item.execution)
-  return complete(item)
+const createDialog = ref(null)
+const deleteDialog = ref(null)
+const deleteTarget = ref(null)
+const showArchive = ref(false)
+const blocked = computed(() => busy.value || !ready.value || needsReload.value)
+
+function handleCompletion(item) {
+  return item.execution ? undo(item) : complete(item)
 }
+
+function duplicate(item) {
+  if (!blocked.value && !pending.value && !item.archived_at) return createDialog.value?.open(duplicateTaskDraft(item))
+}
+
+function askDelete(item) {
+  if (blocked.value) return
+  deleteTarget.value = item
+  deleteDialog.value.showModal()
+}
+
+function cancelDelete() {
+  if (busy.value) return
+  deleteDialog.value?.close()
+  deleteTarget.value = null
+}
+
+async function confirmDelete() {
+  const target = deleteTarget.value
+  if (blocked.value || !target) return
+  if (await remove(target) || items.value.find(item => item.id === target.id)?.planner_version !== target.planner_version) {
+    cancelDelete()
+  }
+}
+
+watch(ready, value => {
+  if (!value) {
+    deleteDialog.value?.close()
+    deleteTarget.value = null
+    showArchive.value = false
+  }
+}, { flush: 'sync' })
 
 function moveDay(offset) {
   selectedDay.value = stepCalendarDay(selectedDay.value, offset)
@@ -38,24 +76,36 @@ function moveDay(offset) {
     <p v-if="busy" role="status" class="flex items-center gap-2"><AppSpinner /> Зберігаємо або завантажуємо…</p>
 
     <PlannerCreateTaskDialog
-      v-model:title="title" :ready="ready" :busy="busy" :pending="pending" :error="error" :create-task="create"
+      ref="createDialog" v-model:title="title" :ready="ready" :busy="busy" :disabled="needsReload"
+      :pending="pending" :draft-needs-recovery="draftNeedsRecovery" :error="error"
+      :create-task="create" :recover-draft="recoverDraft"
     />
+
+    <PlannerCompletionDialog
+      v-if="completion" :choice="completion" :busy="busy" :disabled="needsReload" :error="error"
+      @confirm="day => complete(completion.item, day)" @cancel="cancelCompletion"
+    />
+
+    <dialog ref="deleteDialog" aria-labelledby="delete-task-heading" class="fixed inset-0 m-auto w-[calc(100%-2rem)] max-w-md rounded-xl bg-white p-5 backdrop:bg-slate-900/50" @cancel.prevent="cancelDelete">
+      <h2 id="delete-task-heading" class="text-xl font-semibold">Видалити завдання назавжди?</h2>
+      <p class="mt-3">«{{ deleteTarget?.title }}», його виконання та пов’язані нотатки буде видалено. Цю дію не можна скасувати.</p>
+      <AuthAlert :message="error" />
+      <form class="mt-4 flex flex-wrap gap-3" @submit.prevent="confirmDelete">
+        <button type="button" autofocus class="rounded border px-4 py-2" :disabled="busy" @click="cancelDelete">Скасувати</button>
+        <button type="submit" class="rounded bg-red-700 px-4 py-2 text-white disabled:opacity-50" :disabled="blocked">Видалити назавжди</button>
+      </form>
+    </dialog>
 
     <div v-if="ready" class="grid gap-6 lg:grid-cols-2">
       <section class="space-y-3 rounded-xl border border-slate-200 bg-white p-4" aria-labelledby="undated-heading">
         <h2 id="undated-heading" class="text-xl font-semibold">Без дати</h2>
         <p v-if="!undated.length" class="text-slate-500">Немає завдань без дати.</p>
         <ul class="space-y-3">
-          <li v-for="item in undated" :key="item.id" class="space-y-2 rounded-lg bg-slate-50 p-3">
-            <p class="font-medium">{{ item.title }}</p>
-            <button v-if="!item.occurrence" type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="busy" @click="repair(item)">
-              Відновити створення без дубліката
-            </button>
-            <PlannerTaskDate
-              v-else :occurrence-id="item.occurrence.id" :planned-day="item.occurrence.planned_day"
-              :disabled="busy" :save-date="day => assign(item, day)"
-            />
-          </li>
+          <PlannerTaskCard
+            v-for="item in undated" :key="item.id" :item="item" :disabled="blocked" :duplication-blocked="Boolean(pending)"
+            :rename="rename" :assign="assign" @toggle="handleCompletion" @repair="repair"
+            @archive="archive" @duplicate="duplicate" @delete="askDelete"
+          />
         </ul>
       </section>
 
@@ -78,25 +128,29 @@ function moveDay(offset) {
         </div>
         <p v-if="!selected.length" class="text-slate-500">На цей день немає завдань.</p>
         <ul class="space-y-3">
-          <li v-for="item in selected" :key="item.id" class="rounded-lg bg-slate-50 p-3">
-            <label class="flex items-center gap-3">
-              <input
-                type="checkbox" class="h-5 w-5" :checked="Boolean(item.execution)"
-                :disabled="busy || Boolean(item.execution)" @change="handleCompletion($event, item)"
-              />
-              <span :class="{ 'line-through text-slate-500': item.execution }">{{ item.title }}</span>
-            </label>
-            <PlannerTaskDate
-              :occurrence-id="item.occurrence.id" :planned-day="item.occurrence.planned_day"
-              :disabled="busy" :save-date="day => assign(item, day)"
-            />
-            <p v-if="item.execution" class="mt-2 text-sm text-emerald-700">
-              Виконано · логічний день {{ item.execution.logical_day }}
-              <time :datetime="item.execution.performed_at">{{ item.execution.performed_at }}</time>
-            </p>
-          </li>
+          <PlannerTaskCard
+            v-for="item in selected" :key="item.id" :item="item" :disabled="blocked" :duplication-blocked="Boolean(pending)"
+            :rename="rename" :assign="assign" @toggle="handleCompletion" @repair="repair"
+            @archive="archive" @duplicate="duplicate" @delete="askDelete"
+          />
         </ul>
       </section>
     </div>
+    <section v-if="ready" class="rounded-xl border border-slate-200 bg-white p-4" aria-labelledby="archive-heading">
+      <h2 id="archive-heading">
+        <button type="button" :aria-expanded="showArchive" aria-controls="planner-archive" class="text-xl font-semibold underline" @click="showArchive = !showArchive">
+          Архів ({{ archived.length }})
+        </button>
+      </h2>
+      <div v-show="showArchive" id="planner-archive" class="mt-3">
+        <p v-if="!archived.length" class="text-slate-500">Немає архівованих завдань.</p>
+        <ul v-else class="space-y-3">
+          <PlannerTaskCard
+            v-for="item in archived" :key="item.id" :item="item" :disabled="blocked" :rename="rename" :assign="assign"
+            @restore="restore" @delete="askDelete"
+          />
+        </ul>
+      </div>
+    </section>
   </section>
 </template>

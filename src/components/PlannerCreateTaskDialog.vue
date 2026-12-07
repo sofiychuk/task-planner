@@ -9,9 +9,12 @@ const title = defineModel('title', { type: String, required: true })
 const props = defineProps({
   ready: Boolean,
   busy: Boolean,
+  disabled: Boolean,
   pending: { type: Object, default: null },
+  draftNeedsRecovery: Boolean,
   error: { type: String, default: '' },
   createTask: { type: Function, required: true },
+  recoverDraft: { type: Function, required: true },
 })
 
 const weekdays = [
@@ -35,7 +38,7 @@ const shownDay = computed({
   set: value => { day.value = value },
 })
 const previewOnly = computed(() => days.value.length > 0 || executionType.value !== 'binary')
-const blocked = computed(() => props.busy || !props.ready || previewOnly.value)
+const blocked = computed(() => props.busy || props.disabled || !props.ready || previewOnly.value)
 
 watch(executionType, () => {
   minimum.value = ''
@@ -55,15 +58,15 @@ async function returnToOnce() {
   submitButton.value?.focus()
 }
 
-async function open() {
-  if (!props.ready || props.busy || dialog.value.open) return
-  title.value = props.pending?.title ?? ''
-  day.value = ''
+async function open(initialDraft = null) {
+  if (!props.ready || props.busy || props.disabled || dialog.value.open || (initialDraft && props.pending)) return
+  title.value = props.pending?.title ?? initialDraft?.title ?? ''
+  day.value = initialDraft?.day ?? ''
   attempted.value = false
   resetAdvanced()
   advanced.value.open = false
   await nextTick()
-  if (!props.ready || props.busy || !dialog.value || dialog.value.open) return
+  if (!props.ready || props.busy || props.disabled || !dialog.value || dialog.value.open) return
   dialog.value.showModal()
 }
 
@@ -74,7 +77,8 @@ function close() {
 async function submit() {
   if (blocked.value) return
   attempted.value = true
-  if (await props.createTask(shownDay.value)) {
+  const saved = props.draftNeedsRecovery ? await props.recoverDraft() : await props.createTask(shownDay.value)
+  if (saved) {
     await nextTick()
     dialog.value?.close()
   }
@@ -83,16 +87,21 @@ async function submit() {
 watch(() => props.ready, ready => {
   if (!ready) dialog.value?.close()
 })
+
+defineExpose({ open })
 </script>
 
 <template>
   <div class="space-y-2">
     <button
-      type="button" aria-haspopup="dialog" :disabled="busy || !ready"
+      type="button" aria-haspopup="dialog" :disabled="busy || disabled || !ready"
       class="rounded-lg bg-blue-600 px-4 py-3 font-medium text-white disabled:opacity-50"
-      @click="open"
-    >{{ pending ? 'Повторити створення' : '+ Створити завдання' }}</button>
-    <p v-if="pending" class="text-sm text-amber-800">
+      @click="open()"
+    >{{ draftNeedsRecovery ? 'Відкрити збережену чернетку' : pending ? 'Повторити створення' : '+ Створити завдання' }}</button>
+    <p v-if="draftNeedsRecovery" class="text-sm text-amber-800">
+      Чернетку «{{ pending.title }}» збережено. Її можна явно зберегти як нове завдання.
+    </p>
+    <p v-else-if="pending" class="text-sm text-amber-800">
       Створення «{{ pending.title }}» ще не підтверджено. Повторна спроба використає те саме завдання.
     </p>
 
@@ -111,6 +120,9 @@ watch(() => props.ready, ready => {
       </div>
       <form class="mt-3 space-y-4" @submit.prevent="submit">
         <AuthAlert v-if="error && (attempted || pending)" :message="error" />
+        <p v-if="draftNeedsRecovery" class="text-sm text-amber-800">
+          Буде створено нове завдання. Старий запис та його історію не буде відновлено.
+        </p>
         <div>
           <label for="task-title" class="mb-3 block text-sm font-medium text-slate-600">Назва завдання</label>
           <input
@@ -210,7 +222,7 @@ watch(() => props.ready, ready => {
           ref="submitButton" type="submit"
           class="min-h-[58px] w-full rounded-[10px] bg-slate-600 px-4 py-3 font-semibold text-white enabled:hover:bg-slate-700 disabled:opacity-50"
           :disabled="blocked"
-        >{{ pending ? 'Повторити створення' : 'Створити завдання' }}</button>
+        >{{ draftNeedsRecovery ? 'Зберегти як нове завдання' : pending ? 'Повторити створення' : 'Створити завдання' }}</button>
       </form>
     </dialog>
   </div>

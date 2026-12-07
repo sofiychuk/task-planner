@@ -104,13 +104,17 @@ test('Dashboard, Planner and Settings render distinct content after normal navig
   }
   views.PlannerView.setup = () => ({
     error: '', busy: false, ready: true, pending: null, title: '', selectedDay: '2026-12-02',
-    undated: [], selected: [], formatCalendarDay, reload() {}, create() {}, moveDay() {},
+    undated: [], selected: [], archived: [], needsReload: false, blocked: false,
+    draftNeedsRecovery: false, recoverDraft() {},
+    completion: null, showArchive: false, deleteTarget: null,
+    formatCalendarDay, reload() {}, create() {}, moveDay() {}, cancelDelete() {}, confirmDelete() {},
   })
   views.PlannerView.components = {
     ...authComponents,
     PlannerCreateTaskDialog: () => h('button'),
     PlannerCalendarButton: (_, { slots }) => h('button', slots.default()),
-    PlannerTaskDate: () => h('button'),
+    PlannerCompletionDialog: () => h('dialog'),
+    PlannerTaskCard: () => h('li'),
   }
   const router = await routerWith(auth, views)
   const renderShell = await mountShell(t, auth, router)

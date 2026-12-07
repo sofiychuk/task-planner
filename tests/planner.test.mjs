@@ -6,16 +6,17 @@ import { parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
 import { createClient } from '@supabase/supabase-js'
 import { usePlanner } from '../src/composables/usePlanner.js'
-import { createPlannerRepository, formatCalendarDay, isCalendarDay, logicalDay, stepCalendarDay } from '../src/lib/planner.js'
+import { completionChoices, createPlannerRepository, duplicateTaskDraft, formatCalendarDay, isCalendarDay, stepCalendarDay } from '../src/lib/planner.js'
 import { deferred, flush, mountSfc, mountView } from './auth-test-utils.mjs'
 import { memoryStorage, plannerDatabase } from './planner-test-utils.mjs'
 
 const dateSource = await readFile(new URL('../src/components/PlannerTaskDate.vue', import.meta.url), 'utf8')
 const dateRender = compile(parse(dateSource).descriptor.template.content)
+const cardSource = await readFile(new URL('../src/components/PlannerTaskCard.vue', import.meta.url), 'utf8')
 
 async function dateEditor(props) {
   return mountSfc('../src/components/PlannerTaskDate.vue', {}, ['editing', 'day', 'begin', 'save'], {
-    defineProps: () => props,
+    defineProps: () => props, isCalendarDay,
   })
 }
 
@@ -27,11 +28,17 @@ const PlannerTaskDate = {
   render: dateRender,
 }
 
+const PlannerTaskCard = {
+  props: ['item', 'disabled', 'assign', 'rename', 'duplicationBlocked'],
+  emits: ['toggle', 'repair', 'archive', 'restore', 'duplicate', 'delete'],
+  setup: () => ({ editing: null, title: '', formatCalendarDay, isCalendarDay, toggle() {}, startRename() {}, emit() {} }),
+  components: { PlannerTaskDate },
+  render: compile(parse(cardSource).descriptor.template.content),
+}
+
 async function page(db, storage = memoryStorage(), auth = reactive({ user: { id: 'A' } })) {
   const scope = effectScope()
-  const state = scope.run(() => usePlanner({
-    auth, client: db.client, storage, now: () => new Date('2026-12-02T00:30:00Z'),
-  }))
+  const state = scope.run(() => usePlanner({ auth, client: db.client, storage }))
   await flush()
   return { state, storage, auth, stop: () => scope.stop() }
 }
@@ -39,6 +46,7 @@ async function page(db, storage = memoryStorage(), auth = reactive({ user: { id:
 test('create undated → assign → selected day → complete → remount preserves date and completion', async () => {
   const db = plannerDatabase()
   db.rows.user_settings.push({ user_id: 'A', time_zone: 'Europe/Kyiv', logical_day_start: '04:00:00' })
+  db.setLogicalDay('2026-12-01')
   const first = await page(db)
   const p = first.state
   assert.equal(p.ready.value, true)
@@ -56,6 +64,9 @@ test('create undated → assign → selected day → complete → remount preser
   assert.equal(p.selected.value.length, 1)
   assert.equal(db.rows.task_occurrences[0].original_day, '2026-12-03')
   await p.complete(p.selected.value[0])
+  assert.equal(db.rows.task_executions.length, 0)
+  assert.equal(p.completion.value.plannedOption, null)
+  await p.complete(p.completion.value.item, p.completion.value.today)
   assert.equal(p.selected.value[0].execution.performed_at, '2026-12-02T00:30:00.000Z')
   assert.equal(p.selected.value[0].execution.logical_day, '2026-12-01')
   await p.complete(p.selected.value[0])
@@ -71,15 +82,15 @@ test('create undated → assign → selected day → complete → remount preser
 })
 
 for (const afterCommit of [false, true]) {
-  test(`occurrence failure (committed=${afterCommit}) is retryable without duplicate, including after remount`, async () => {
+  test(`atomic creation reconciles failure (committed=${afterCommit}), including after remount`, async () => {
     const db = plannerDatabase()
     const first = await page(db)
-    db.fail('task_occurrences', 'insert', afterCommit)
+    db.fail('create', afterCommit)
     first.state.title.value = 'Не дублювати'
     await first.state.create()
-    assert.match(first.state.error.value, /дубліката не буде/)
-    assert.equal(db.rows.tasks.length, 1)
-    assert.ok(first.state.pending.value)
+    assert.equal(db.rows.tasks.length, Number(afterCommit))
+    assert.equal(Boolean(first.state.pending.value), !afterCommit)
+    const id = db.calls.find(call => call.action === 'create').args.p_task_id
     first.stop()
     const next = await page(db, first.storage)
     if (!afterCommit) {
@@ -87,6 +98,7 @@ for (const afterCommit of [false, true]) {
       await next.state.create()
     } else assert.equal(next.state.pending.value, null)
     assert.equal(db.rows.tasks.length, 1)
+    assert.equal(db.rows.tasks[0].id, id)
     assert.equal(db.rows.task_occurrences.length, 1)
     assert.equal(next.state.undated.value.length, 1)
     next.stop()
@@ -96,20 +108,19 @@ for (const afterCommit of [false, true]) {
 test('lost task response and double submit reuse the persisted draft ID', async () => {
   const db = plannerDatabase()
   const p = await page(db)
-  db.fail('tasks', 'insert', true)
+  db.fail('create', true)
   p.state.title.value = 'Одне завдання'
-  await p.state.create()
-  assert.equal(db.rows.tasks.length, 1)
   await Promise.all([p.state.create(), p.state.create()])
   assert.equal(db.rows.tasks.length, 1)
   assert.equal(db.rows.task_occurrences.length, 1)
+  assert.equal(db.calls.filter(call => call.action === 'create').length, 1)
   p.stop()
 })
 
 test('dated creation keeps the original draft after a failed occurrence and restores it on remount', async () => {
   const db = plannerDatabase()
   const first = await page(db)
-  db.fail('task_occurrences')
+  db.fail('create')
   first.state.title.value = 'На запланований день'
   assert.equal(await first.state.create('2026-12-03'), false)
   const draft = { ...first.state.pending.value }
@@ -129,17 +140,20 @@ test('dated creation keeps the original draft after a failed occurrence and rest
   next.stop()
 })
 
-test('retry after a failed refresh does not create a duplicate or overwrite a moved date', async () => {
+test('confirmed creation with failed refresh blocks writes until reload; replay preserves a moved date', async () => {
   const db = plannerDatabase()
   const p = await page(db)
-  db.fail('tasks', 'select')
+  db.fail('load')
   p.state.title.value = 'Уже записано'
-  assert.equal(await p.state.create('2026-12-03'), false)
-  const draft = p.state.pending.value
-  assert.equal(p.state.title.value, 'Уже записано')
-  assert.equal(db.rows.task_occurrences[0].planned_day, draft.day)
-  await createPlannerRepository(db.client, 'A').assign(draft.id, '2026-12-04')
-  assert.equal(await p.state.create(), true)
+  assert.equal(await p.state.create('2026-12-03'), true)
+  assert.equal(p.state.needsReload.value, true)
+  assert.match(p.state.error.value, /Завдання створено/)
+  assert.equal(await p.state.create(), false)
+  const repo = createPlannerRepository(db.client, 'A')
+  const [item] = (await repo.load()).items
+  await repo.assign(item, '2026-12-04')
+  assert.equal(await repo.create({ id: item.id, title: 'Не перезаписати', day: '2026-12-03' }), 'unchanged')
+  await p.state.reload()
   assert.equal(p.state.pending.value, null)
   assert.equal(db.rows.tasks.length, 1)
   assert.equal(db.rows.task_occurrences.length, 1)
@@ -151,15 +165,17 @@ test('retry after a failed refresh does not create a duplicate or overwrite a mo
 test('dialog resets on open, blocks advanced settings and preserves input when save fails', async () => {
   const title = ref('Previous draft')
   let success = false
+  let recoveries = 0
   const submissions = []
   const props = reactive({
     ready: true, busy: false, pending: null,
     createTask: async day => { submissions.push({ title: title.value, day }); return success },
+    recoverDraft: async () => { recoveries += 1; return true },
   })
   const { state, unmount } = await mountSfc('../src/components/PlannerCreateTaskDialog.vue', {}, [
     'dialog', 'advanced', 'day', 'days', 'executionType', 'minimum', 'maximum',
     'open', 'submit', 'returnToOnce', 'shownDay',
-  ], { defineModel: () => title, defineProps: () => props })
+  ], { defineModel: () => title, defineProps: () => props, defineExpose() {} })
   state.dialog.value = { open: false, showModal() { this.open = true }, close() { this.open = false } }
   state.advanced.value = { open: true }
   state.day.value = '2026-12-02'
@@ -204,6 +220,16 @@ test('dialog resets on open, blocks advanced settings and preserves input when s
   await state.submit()
   assert.deepEqual(submissions.at(-1), { title: 'Без дати', day: '' })
   assert.equal(state.dialog.value.open, false)
+  await state.open(duplicateTaskDraft({ title: 'Оригінал', occurrence: { planned_day: '2026-12-04' } }))
+  assert.equal(title.value, 'Оригінал (копія)')
+  assert.equal(state.shownDay.value, '')
+  assert.equal(submissions.length, 3, 'Opening a duplicate does not write')
+  props.pending = { title: 'Legacy', day: null }
+  props.draftNeedsRecovery = true
+  assert.equal(recoveries, 0)
+  await state.submit()
+  assert.equal(recoveries, 1)
+  assert.equal(submissions.length, 3, 'Manual recovery must not use the ordinary retry')
   unmount()
 })
 
@@ -226,8 +252,8 @@ test('the optional calendar date can be selected and cleared independently', asy
 test('orphan task can be repaired without the original browser draft', async () => {
   const db = plannerDatabase()
   const repo = createPlannerRepository(db.client, 'A')
-  db.fail('task_occurrences')
-  await assert.rejects(repo.create({ id: 'orphan', title: 'Відновити' }))
+  await repo.create({ id: 'orphan', title: 'Відновити' })
+  db.rows.task_occurrences.length = 0
   const p = await page(db)
   assert.equal(p.state.undated.value[0].occurrence, null)
   await p.state.repair(p.state.undated.value[0])
@@ -240,11 +266,17 @@ test('lost completion response is safe to retry and preserves its original times
   const db = plannerDatabase()
   const repo = createPlannerRepository(db.client, 'A')
   await repo.create({ id: 'task', title: 'Finish' })
-  await repo.assign('task', '2026-12-10')
   const { items } = await repo.load()
-  db.fail('task_executions', 'insert', true)
-  await assert.rejects(repo.complete(items[0], '2026-12-02T10:00:00Z'))
-  await repo.complete(items[0], '2026-12-03T10:00:00Z')
+  db.setClock('2026-12-02T10:00:00.000Z')
+  db.fail('complete', true)
+  await assert.rejects(repo.complete(items[0], 'stable-attempt'))
+  const [completed] = (await repo.load()).items
+  assert.equal(await repo.archive(completed), 'applied')
+  const [archived] = (await repo.load()).items
+  db.setClock('2026-12-03T10:00:00.000Z')
+  assert.equal(await repo.complete(items[0], 'stable-attempt'), 'unchanged')
+  assert.equal(await repo.complete(archived, 'different-attempt'), 'conflict')
+  assert.equal((await repo.load()).items[0].planner_version, archived.planner_version)
   assert.equal(db.rows.task_executions.length, 1)
   assert.equal(db.rows.task_executions[0].performed_at, '2026-12-02T10:00:00.000Z')
   assert.equal(db.rows.task_executions[0].logical_day, '2026-12-02')
@@ -255,27 +287,30 @@ test('assignment failure is not shown optimistically; first original day survive
   const p = await page(db)
   p.state.title.value = 'Plan'
   await p.state.create()
-  db.fail('task_occurrences', 'update')
+  db.fail('assign')
   await p.state.assign(p.state.undated.value[0], '2026-12-04')
   assert.equal(p.state.undated.value.length, 1)
   assert.ok(p.state.error.value)
   const repo = createPlannerRepository(db.client, 'A')
-  const id = p.state.undated.value[0].occurrence.id
-  await repo.assign(id, '2026-12-04')
-  await repo.assign(id, '2026-12-05')
+  await repo.assign(p.state.undated.value[0], '2026-12-04')
+  await repo.assign((await repo.load()).items[0], '2026-12-05')
+  await repo.assign((await repo.load()).items[0], '')
+  assert.equal(db.rows.task_occurrences[0].planned_day, null)
+  await repo.assign((await repo.load()).items[0], '2026-12-05')
   assert.equal(db.rows.task_occurrences[0].original_day, '2026-12-04')
   assert.equal(db.rows.task_occurrences[0].planned_day, '2026-12-05')
   p.stop()
 })
 
-test('settings are read at completion; missing settings use schema defaults', async () => {
+test('completion uses the server day even when it changed after load', async () => {
   const db = plannerDatabase()
   const repo = createPlannerRepository(db.client, 'A')
   await repo.create({ id: 'task', title: 'Settings' })
   const { items, settings } = await repo.load()
   assert.equal(settings.time_zone, 'UTC')
-  db.rows.user_settings.push({ user_id: 'A', time_zone: 'America/Los_Angeles', logical_day_start: '04:00:00' })
-  await repo.complete(items[0], '2026-12-02T10:00:00Z')
+  db.setClock('2026-12-02T10:00:00.000Z')
+  db.setLogicalDay('2026-12-01')
+  await repo.complete(items[0], 'attempt')
   assert.equal(db.rows.task_executions[0].logical_day, '2026-12-01')
 })
 
@@ -284,7 +319,7 @@ test('account change ignores stale loads and hides previous account data', async
   await createPlannerRepository(db.client, 'A').create({ id: 'secret', title: 'Private' })
   const p = await page(db)
   const wait = deferred()
-  db.hold('tasks', 'select', wait.promise)
+  db.hold('load', wait.promise)
   const loading = p.state.reload()
   p.auth.user = { id: 'B' }
   await flush()
@@ -300,9 +335,9 @@ test('blank title, invalid dates and storage failures never write tasks', async 
   const repo = createPlannerRepository(db.client, 'A')
   await assert.rejects(repo.create({ id: 'empty', title: '  ' }))
   await assert.rejects(repo.create({ id: 'invalid-date', title: 'Invalid', day: '2026-02-30' }))
-  for (const value of ['', '2026-02-30', '2026-13-02', '0000-01-01', 'bad']) {
+  for (const value of ['2026-02-30', '2026-13-02', '0000-01-01', 'bad']) {
     assert.equal(isCalendarDay(value), false)
-    await assert.rejects(repo.assign('missing', value))
+    assert.throws(() => repo.assign({ id: 'missing' }, value))
   }
   assert.equal(isCalendarDay('2028-02-29'), true)
   const p = await page(db, { getItem: () => null, setItem() { throw new Error('Storage blocked') } })
@@ -322,19 +357,18 @@ test('day navigation uses calendar arithmetic across month, year, leap and DST b
   assert.equal(formatCalendarDay('2026-12-02'), 'Середа, 2 грудня')
 })
 
-test('logical day respects boundary, calendar rollover, DST and non-integer time zones', () => {
-  const kyiv = { time_zone: 'Europe/Kyiv', logical_day_start: '04:00:00' }
-  for (const [instant, settings, expected] of [
-    ['2026-12-02T01:59:59Z', kyiv, '2026-12-01'],
-    ['2026-12-02T02:00:00Z', kyiv, '2026-12-02'],
-    ['2026-01-01T00:00:00Z', kyiv, '2025-12-31'],
-    ['2026-03-29T00:30:00Z', kyiv, '2026-03-28'],
-    ['2026-03-29T01:00:00Z', kyiv, '2026-03-29'],
-    ['2026-10-25T00:30:00Z', kyiv, '2026-10-24'],
-    ['2026-10-25T01:30:00Z', kyiv, '2026-10-24'],
-    ['2026-12-01T18:20:00Z', { time_zone: 'Asia/Kathmandu', logical_day_start: '00:00:00' }, '2026-12-02'],
-    ['2026-12-02T00:00:00Z', {}, '2026-12-02'],
-  ]) assert.equal(logicalDay(instant, settings), expected, instant)
+test('calendar endpoints are supported and historical out-of-range dates render without throwing', () => {
+  for (const edge of ['0001-01-01', '9999-12-31']) {
+    assert.ok(isCalendarDay(edge))
+    assert.ok(formatCalendarDay(edge, true).endsWith(edge.slice(0, 4)))
+  }
+  assert.equal(stepCalendarDay('0001-01-01', -1), '0001-01-01')
+  assert.equal(stepCalendarDay('9999-12-31', 1), '9999-12-31')
+  for (const legacy of ['4713-01-01 BC', '10000-01-01']) {
+    assert.equal(isCalendarDay(legacy), false)
+    assert.equal(formatCalendarDay(legacy, true), legacy)
+    assert.equal(completionChoices(legacy, '2026-12-02').plannedOption, null)
+  }
 })
 
 test('actual PlannerView script/template renders selected task and persisted checkbox after remount', async () => {
@@ -344,13 +378,17 @@ test('actual PlannerView script/template renders selected task and persisted che
   const render = compile(parse(source).descriptor.template.content)
   async function mount() {
     const view = await mountView('PlannerView', reactive({ user: { id: 'A' } }), [
-      'title', 'selectedDay', 'undated', 'selected', 'error', 'busy', 'ready', 'pending',
-      'reload', 'create', 'repair', 'assign', 'complete', 'handleCompletion', 'moveDay', 'formatCalendarDay',
+      'title', 'selectedDay', 'undated', 'selected', 'archived', 'error', 'busy', 'ready', 'pending', 'needsReload',
+      'draftNeedsRecovery', 'reload', 'create', 'recoverDraft', 'repair', 'assign', 'rename', 'archive', 'restore',
+      'remove', 'complete', 'cancelCompletion',
+      'completion', 'handleCompletion', 'moveDay', 'formatCalendarDay', 'blocked', 'createDialog',
+      'deleteDialog', 'deleteTarget', 'showArchive', 'duplicate', 'askDelete', 'cancelDelete', 'confirmDelete',
     ], {
       getSupabase: () => db.client,
       usePlanner: options => usePlanner({ ...options, storage }),
       stepCalendarDay,
       formatCalendarDay,
+      duplicateTaskDraft,
     })
     await flush()
     return {
@@ -361,9 +399,10 @@ test('actual PlannerView script/template renders selected task and persisted che
         components: {
           AuthAlert: props => h('p', props.message),
           AppSpinner: () => h('span'),
-           PlannerCreateTaskDialog: () => h('button'),
-           PlannerCalendarButton: (_, { slots }) => h('button', slots.default()),
-          PlannerTaskDate,
+          PlannerCreateTaskDialog: () => h('button'),
+          PlannerCompletionDialog: () => h('div', 'Вибір фактичного дня'),
+          PlannerCalendarButton: (_, { slots }) => h('button', slots.default()),
+          PlannerTaskCard,
         },
       })),
     }
@@ -371,32 +410,43 @@ test('actual PlannerView script/template renders selected task and persisted che
   let view = await mount()
   view.state.title.value = 'UI persistence'
   await view.state.create()
-  view.state.selectedDay.value = '2026-12-05'
-  await view.state.assign(view.state.undated.value[0], '2026-12-05')
+  view.state.selectedDay.value = '2026-12-02'
+  await view.state.assign(view.state.undated.value[0], '2026-12-02')
   let html = await view.html()
   assert.match(html, /Без дати/)
   assert.match(html, /Обраний день/)
   assert.match(html, /UI persistence/)
   assert.doesNotMatch(html, /type="checkbox"[^>]*checked/)
-  db.fail('task_executions')
-  const event = { target: { checked: true } }
-  const failed = view.state.handleCompletion(event, view.state.selected.value[0])
-  assert.equal(event.target.checked, false, 'Native checkbox must not show an unpersisted completion')
-  await failed
+  db.fail('complete')
+  await view.state.handleCompletion(view.state.selected.value[0])
   assert.doesNotMatch(await view.html(), /type="checkbox"[^>]*checked/)
-  await view.state.handleCompletion(event, view.state.selected.value[0])
-  assert.match(await view.html(), /type="checkbox"[^>]*checked[^>]*disabled/)
+  await view.state.handleCompletion(view.state.selected.value[0])
+  assert.match(await view.html(), /type="checkbox"[^>]*checked/)
+  assert.doesNotMatch(await view.html(), />\s*Перенести\s*</)
   view.unmount()
   view = await mount()
-  view.state.selectedDay.value = '2026-12-05'
+  view.state.selectedDay.value = '2026-12-02'
   html = await view.html()
   assert.match(html, /UI persistence/)
-  assert.match(html, /type="checkbox"[^>]*checked[^>]*disabled/)
+  assert.match(html, /type="checkbox"[^>]*checked/)
   assert.match(html, /Виконано/)
+  const item = view.state.selected.value[0]
+  const native = { open: false, showModal() { this.open = true }, close() { this.open = false } }
+  view.state.deleteDialog.value = native
+  view.state.askDelete(item)
+  assert.equal(native.open, true)
+  assert.equal(db.calls.filter(call => call.action === 'delete').length, 0)
+  view.state.cancelDelete()
+  assert.equal(native.open, false)
+  assert.equal(db.rows.tasks.length, 1)
+  view.state.askDelete(item)
+  await view.state.confirmDelete()
+  assert.equal(native.open, false)
+  assert.equal(db.rows.tasks.length, 0)
   view.unmount()
 })
 
-test('real Supabase SDK sends authenticated, owner-scoped, idempotent writes to the existing tables', async () => {
+test('real Supabase SDK sends authenticated, owner-scoped RPCs with a version and execution ID', async () => {
   const requests = []
   const client = createClient('https://planner.example', 'synthetic-publishable-key', {
     accessToken: async () => 'synthetic-account-token',
@@ -405,12 +455,7 @@ test('real Supabase SDK sends authenticated, owner-scoped, idempotent writes to 
         const headers = new Headers(init.headers)
         const body = init.body ? JSON.parse(init.body) : null
         requests.push({ url: new URL(url), method: init.method, headers, body })
-        let response = []
-        if (String(url).includes('user_settings')) {
-          response = { user_id: 'A', time_zone: 'Europe/Kyiv', logical_day_start: '04:00:00' }
-        } else if (init.method === 'PATCH') {
-          response = { id: 'task', ...body }
-        }
+        const response = body.p_action ? 'applied' : { logical_day: '2026-12-02', settings: {}, items: [] }
         return new Response(JSON.stringify(response), {
           status: 200, headers: { 'Content-Type': 'application/json' },
         })
@@ -418,29 +463,25 @@ test('real Supabase SDK sends authenticated, owner-scoped, idempotent writes to 
     },
   })
   const repo = createPlannerRepository(client, 'A')
+  await repo.load()
   await repo.create({ id: 'task', title: 'SDK' })
-  await repo.assign('task', '2026-12-05')
-  await repo.complete({ id: 'task', occurrence: { id: 'task' } }, '2026-12-02T00:30:00Z')
-  const inserts = requests.filter(request => request.method === 'POST')
-  assert.deepEqual(inserts.map(request => request.url.pathname), [
-    '/rest/v1/tasks', '/rest/v1/task_occurrences', '/rest/v1/task_executions',
+  const item = { id: 'task', planner_version: '9007199254740993' }
+  await repo.assign(item, '')
+  await repo.complete(item, 'attempt', '2026-12-01')
+  await repo.undo({ ...item, execution: { id: 'attempt' } })
+  assert.deepEqual(requests.map(request => request.url.pathname), [
+    '/rest/v1/rpc/planner_load', ...Array(4).fill('/rest/v1/rpc/planner_mutate'),
   ])
   for (const request of requests) {
     assert.equal(request.headers.get('authorization'), 'Bearer synthetic-account-token')
+    assert.equal(request.body.p_account, 'A')
   }
-  for (const request of inserts) {
-    assert.match(request.headers.get('prefer'), /resolution=ignore-duplicates/)
-    assert.equal(request.url.searchParams.get('on_conflict'), 'id')
-    assert.equal(request.body.user_id, 'A')
-  }
-  assert.equal(inserts[1].body.task_id, inserts[0].body.id)
-  assert.equal(inserts[1].body.planned_day, null)
-  assert.equal(inserts[2].body.logical_day, '2026-12-01')
-  assert.equal(inserts[2].body.performed_at, '2026-12-02T00:30:00.000Z')
-  const assignment = requests.find(request => request.method === 'PATCH')
-  assert.equal(assignment.url.searchParams.get('user_id'), 'eq.A')
-  assert.equal(assignment.url.searchParams.get('id'), 'eq.task')
-  assert.deepEqual(assignment.body, { planned_day: '2026-12-05' })
+  assert.equal(requests[1].body.p_task_id, 'task')
+  assert.equal(requests[2].body.p_day, null)
+  assert.equal(requests[2].body.p_version, item.planner_version)
+  assert.equal(requests[3].body.p_day, '2026-12-01')
+  assert.equal(requests[3].body.p_execution_id, requests[4].body.p_execution_id)
+  assert.equal('performed_at' in requests[3].body, false)
 })
 
 test('two independent task date pickers update only their occurrence; reschedule beyond tomorrow and remount without duplicates', async () => {
@@ -473,10 +514,10 @@ test('two independent task date pickers update only their occurrence; reschedule
   assert.equal(p.selectedDay.value, '2026-12-02', 'Saving a task date does not change the viewing calendar')
   assert.deepEqual(db.rows.task_occurrences.find(o => o.id === b.occurrence.id), bBefore)
   assert.equal(p.undated.value.length, 1)
-  const writes = db.calls.filter(call => call.operation !== 'select').length
+  const writes = db.calls.filter(call => call.action !== 'load').length
   p.selectedDay.value = '2026-12-03'
   assert.equal(p.selected.value[0].id, a.id)
-  assert.equal(db.calls.filter(call => call.operation !== 'select').length, writes, 'Viewing a day must not write')
+  assert.equal(db.calls.filter(call => call.action !== 'load').length, writes, 'Viewing a day must not write')
   const planned = p.selected.value[0]
   const aBeforeMove = structuredClone(db.rows.task_occurrences.find(o => o.id === aId))
   const moveEditor = await dateEditor(reactive({
@@ -532,9 +573,9 @@ test('date editor keeps failed edits open, resets to the persisted day on reopen
 })
 
 test('date-picker templates expose task-level actions and an unrestricted date input, not a global assignment', async () => {
-  const plannerSource = await readFile(new URL('../src/views/PlannerView.vue', import.meta.url), 'utf8')
+  const plannerSource = await readFile(new URL('../src/components/PlannerTaskCard.vue', import.meta.url), 'utf8')
   assert.doesNotMatch(plannerSource, /assign\(item,\s*selectedDay\)/)
-  assert.equal((plannerSource.match(/<PlannerTaskDate/g) ?? []).length, 2)
+  assert.equal((plannerSource.match(/<PlannerTaskDate/g) ?? []).length, 1)
   for (const [plannedDay, label] of [[null, 'Призначити дату'], ['2026-12-03', 'Перенести']]) {
     const html = await renderToString(createSSRApp({
       render: () => h(PlannerTaskDate, { occurrenceId: 'id', plannedDay, disabled: false, saveDate() {} }),
@@ -543,4 +584,243 @@ test('date-picker templates expose task-level actions and an unrestricted date i
   }
   // The picker imposes no min/max restricting a move to today or tomorrow.
   assert.doesNotMatch(dateSource, /(?:\bmin|\bmax)=/)
+})
+
+test('undated and planned-today completion write immediately using the current logical day', async t => {
+  const db = plannerDatabase()
+  db.rows.user_settings.push({ user_id: 'A', time_zone: 'Europe/Kyiv', logical_day_start: '04:00:00' })
+  db.setLogicalDay('2026-12-01')
+  const { state: p, stop } = await page(db)
+  t.after(stop)
+  for (const plannedDay of ['', '2026-12-01']) {
+    p.title.value = `Task ${plannedDay}`
+    await p.create(plannedDay)
+    const item = p.items.value.at(-1)
+    const before = structuredClone(db.rows.task_occurrences.at(-1))
+    assert.equal(await p.complete(item), true)
+    assert.equal(p.completion.value, null)
+    assert.equal(db.rows.task_executions.at(-1).logical_day, '2026-12-01')
+    assert.equal(db.rows.task_executions.at(-1).performed_at, '2026-12-02T00:30:00.000Z')
+    assert.deepEqual(db.rows.task_occurrences.at(-1), before)
+  }
+})
+
+test('past planned day: cancel writes nothing; past planned or another day records no exact time', async t => {
+  const db = plannerDatabase()
+  const { state: p, stop } = await page(db)
+  t.after(stop)
+  p.title.value = 'Минуле завдання'
+  await p.create('2026-11-29')
+  const before = structuredClone(db.rows.task_occurrences[0])
+  assert.equal(await p.complete(p.items.value[0]), false)
+  assert.equal(p.completion.value.plannedOption, '2026-11-29')
+  p.cancelCompletion()
+  assert.equal(db.rows.task_executions.length, 0)
+  await p.complete(p.items.value[0])
+  assert.equal(await p.complete(p.completion.value.item, '2026-12-03'), false)
+  assert.equal(db.rows.task_executions.length, 0)
+  assert.equal(await p.complete(p.completion.value.item, p.completion.value.plannedOption), true)
+  const first = db.rows.task_executions[0]
+  assert.equal(first.logical_day, '2026-11-29')
+  assert.equal(first.performed_at, null)
+  assert.equal(first.created_at, '2026-12-02T00:30:00.000Z')
+  assert.equal(await p.assign(p.items.value[0], ''), false)
+  assert.equal(await p.undo(p.items.value[0]), true)
+  await p.complete(p.items.value[0])
+  assert.equal(await p.complete(p.completion.value.item, '2026-11-23'), true)
+  assert.equal(db.rows.task_executions[0].logical_day, '2026-11-23')
+  assert.notEqual(db.rows.task_executions[0].id, first.id)
+  assert.deepEqual(db.rows.task_occurrences[0], before)
+})
+
+test('completion dialog validates other dates and only emits a write on confirmation', async t => {
+  const props = reactive({ choice: { today: '2026-12-02', plannedOption: '2026-12-01' }, busy: false })
+  const events = []
+  const source = await readFile(new URL('../src/components/PlannerCompletionDialog.vue', import.meta.url), 'utf8')
+  const view = await mountSfc('../src/components/PlannerCompletionDialog.vue', {}, ['option', 'another', 'submit', 'cancel'], {
+    defineProps: () => props, defineEmits: () => (...args) => events.push(args), onMounted() {}, isCalendarDay,
+  })
+  t.after(view.unmount)
+  const { option, another, submit, cancel } = view.state
+  option.value = 'other'
+  another.value = '2026-12-03'
+  submit()
+  assert.deepEqual(events, [])
+  cancel()
+  another.value = '2026-11-11'
+  submit()
+  option.value = 'planned'
+  submit()
+  props.busy = true
+  submit()
+  assert.deepEqual(events, [['cancel'], ['confirm', '2026-11-11'], ['confirm', '2026-12-01']])
+  assert.match(source, /:max="choice\.today"/)
+  assert.match(source, /v-if="choice\.plannedOption"/)
+})
+
+test('rename and archive preserve execution and snapshot; archive allows only restore and delete', async t => {
+  const db = plannerDatabase()
+  const { state: p, stop } = await page(db)
+  t.after(stop)
+  p.title.value = 'До редагування'
+  await p.create('2026-12-02')
+  await p.complete(p.items.value[0])
+  const { occurrence, execution } = p.items.value[0]
+  assert.equal(await p.rename(p.items.value[0], '  Нова назва '), true)
+  assert.equal(p.items.value[0].title, 'Нова назва')
+  await p.archive(p.items.value[0])
+  assert.equal(p.selected.value.length, 0)
+  const html = await renderToString(createSSRApp({
+    render: () => h(PlannerTaskCard, { item: p.archived.value[0] }),
+  }))
+  assert.match(html, /Відновити/)
+  assert.match(html, /Видалити назавжди/)
+  assert.doesNotMatch(html, /Дублювати|Редагувати|checkbox|Перенести/)
+  assert.equal(await p.undo(p.archived.value[0]), false)
+  await p.restore(p.archived.value[0])
+  assert.equal(p.archived.value.length, 0)
+  assert.deepEqual(p.items.value[0].occurrence, occurrence)
+  assert.deepEqual(p.items.value[0].execution, execution)
+})
+
+test('stale completion and undo cannot resurrect or remove a newer result', async () => {
+  const db = plannerDatabase()
+  const repo = createPlannerRepository(db.client, 'A')
+  await repo.create({ id: 't', title: 'One' })
+  const current = async () => (await repo.load()).items[0]
+  const before = await current()
+  assert.equal(await repo.complete(before, 'old'), 'applied')
+  const oldExecution = await current()
+  assert.equal(await repo.undo(oldExecution), 'applied')
+  assert.equal(await repo.complete(before, 'old'), 'conflict')
+  assert.equal(await repo.complete(await current(), 'new'), 'applied')
+  assert.equal(await repo.undo(oldExecution), 'conflict')
+  assert.equal((await current()).execution.id, 'new')
+})
+
+test('two tabs persist separate create drafts; a legacy task can resume its missing occurrence', async t => {
+  const db = plannerDatabase()
+  const storage = memoryStorage()
+  const [a, b] = await Promise.all([page(db, storage), page(db, storage)])
+  t.after(a.stop); t.after(b.stop)
+  a.state.title.value = 'A'
+  b.state.title.value = 'B'
+  db.fail('create'); db.fail('create')
+  await Promise.all([a.state.create(), b.state.create()])
+  const ids = [a.state.pending.value.id, b.state.pending.value.id]
+  assert.notEqual(...ids)
+  assert.equal(storage.length, 2)
+  await a.state.create()
+  assert.equal(storage.length, 1)
+  await b.state.create()
+  assert.deepEqual(db.rows.tasks.map(row => row.id), ids)
+  await createPlannerRepository(db.client, 'A').create({ id: 'legacy', title: 'Existing' })
+  db.rows.task_occurrences.pop()
+  storage.setItem('planner:pending:A', JSON.stringify({ id: 'legacy', title: 'Legacy', day: '2026-12-01' }))
+  const restarted = await page(db, storage)
+  t.after(restarted.stop)
+  assert.equal(await restarted.state.create(), true)
+  assert.equal(db.calls.at(-2).action, 'resume_create')
+  assert.equal(db.rows.tasks.at(-1).title, 'Existing')
+  assert.equal(db.rows.task_occurrences.at(-1).planned_day, '2026-12-01')
+  assert.equal(storage.length, 0)
+})
+
+test('missing legacy draft never recreates its UUID; only explicit recovery writes a new UUID', async t => {
+  const db = plannerDatabase()
+  const storage = memoryStorage()
+  const draft = { id: 'pre-migration-deletion', title: 'Збережений текст', day: '2026-12-01' }
+  const legacyKey = 'planner:pending:A'
+  storage.setItem(legacyKey, JSON.stringify(draft))
+  // An older build may also have left a copy of that same draft.
+  storage.setItem(`${legacyKey}:${draft.id}`, JSON.stringify(draft))
+  const first = await page(db, storage)
+  t.after(first.stop)
+  assert.equal(await first.state.create(), false)
+  assert.equal(first.state.draftNeedsRecovery.value, true)
+  assert.equal(first.state.title.value, draft.title)
+  assert.deepEqual(JSON.parse(storage.getItem(legacyKey)), draft)
+  assert.equal(await first.state.create(), false)
+  assert.equal(db.calls.filter(call => call.action === 'create').length, 0)
+
+  db.fail('create')
+  assert.equal(await first.state.recoverDraft(), false)
+  const replacement = { ...first.state.pending.value }
+  assert.notEqual(replacement.id, draft.id)
+  assert.equal(replacement.title, draft.title)
+  assert.deepEqual(JSON.parse(storage.getItem(legacyKey)), draft)
+  assert.equal(db.rows.tasks.length, 0)
+  const restarted = await page(db, storage)
+  t.after(restarted.stop)
+  assert.equal(restarted.state.pending.value.id, replacement.id)
+  assert.equal(await restarted.state.create(), true)
+  assert.deepEqual(db.rows.tasks.map(row => row.id), [replacement.id])
+  assert.equal(db.rows.task_occurrences[0].planned_day, draft.day)
+  assert.equal(storage.length, 0)
+})
+
+test('an unavailable create under a mismatched JWT preserves the account draft and retries its UUID', async t => {
+  const db = plannerDatabase()
+  const first = await page(db)
+  t.after(first.stop)
+  first.state.title.value = 'Чернетка А'
+  db.setJwtOwner('B')
+  assert.equal(await first.state.create(), false)
+  const { id, title } = first.state.pending.value
+  assert.equal(title, 'Чернетка А')
+  assert.equal(first.state.title.value, title)
+  assert.equal(first.state.draftNeedsRecovery.value, false)
+  assert.equal(first.storage.length, 1)
+  assert.equal(db.rows.tasks.length, 0)
+  first.auth.user = { id: 'B' }
+  await flush()
+  assert.equal(first.state.pending.value, null)
+  db.setJwtOwner('A')
+  first.auth.user = { id: 'A' }
+  await flush()
+  assert.equal(first.state.pending.value.id, id)
+  assert.equal(await first.state.create(), true)
+  assert.deepEqual(db.rows.tasks.map(task => [task.id, task.user_id]), [[id, 'A']])
+})
+
+test('incompatible occurrence is displayed without allowing date changes or recording a completion', async t => {
+  const db = plannerDatabase()
+  const repo = createPlannerRepository(db.client, 'A')
+  await repo.create({ id: 'mixed', title: 'Historical' })
+  db.rows.task_occurrences[0].metric = 'count'
+  db.rows.task_occurrences[0].target_max = 10
+  const before = structuredClone(db.rows.task_occurrences[0])
+  const { state: p, stop } = await page(db)
+  t.after(stop)
+  const [item] = p.items.value
+  assert.equal(item.snapshot_compatible, false)
+  const html = await renderToString(createSSRApp({ render: () => h(PlannerTaskCard, { item }) }))
+  assert.match(html, /несумісні/)
+  assert.match(html, /type="checkbox"[^>]*disabled/)
+  assert.equal(await p.complete(item), false)
+  assert.match(p.error.value, /Історію не змінено/)
+  assert.equal(await p.assign(item, '2026-12-01'), false)
+  assert.equal(db.rows.task_executions.length, 0)
+  assert.deepEqual(db.rows.task_occurrences[0], before)
+  assert.equal(await p.rename(item, 'Still usable'), true)
+})
+
+test('hard delete keeps only the UUID receipt; delayed creation cannot resurrect the task', async t => {
+  const db = plannerDatabase()
+  const { state: p, stop } = await page(db)
+  t.after(stop)
+  p.title.value = 'Незворотно'
+  await p.create('2026-12-02')
+  await p.complete(p.items.value[0])
+  await p.archive(p.items.value[0])
+  const archived = p.archived.value[0]
+  const { id } = archived
+  db.fail('delete', true)
+  assert.equal(await p.remove(archived), true)
+  assert.deepEqual([...db.receipts], [id])
+  assert.equal(db.rows.task_occurrences.length, 0)
+  assert.equal(db.rows.task_executions.length, 0)
+  assert.equal(await p.remove(archived), true)
+  assert.equal(await createPlannerRepository(db.client, 'A').create({ id, title: 'Старий запит' }), 'creation_consumed')
+  assert.equal(db.rows.tasks.length, 0)
 })
