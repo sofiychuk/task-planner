@@ -7,20 +7,22 @@ import PlannerCompletionDialog from '../components/PlannerCompletionDialog.vue'
 import PlannerCreateTaskDialog from '../components/PlannerCreateTaskDialog.vue'
 import PlannerTaskCard from '../components/PlannerTaskCard.vue'
 import PlannerQuantityConfigDialog from '../components/PlannerQuantityConfigDialog.vue'
+import PlannerQuantityAttemptDialog from '../components/PlannerQuantityAttemptDialog.vue'
 import { usePlanner } from '../composables/usePlanner.js'
 import { duplicateTaskDraft, formatCalendarDay, stepCalendarDay } from '../lib/planner.js'
 import { getSupabase } from '../lib/supabase'
 import { useAuthStore } from '../stores/auth'
 
+const auth = useAuthStore()
 const {
-  title, selectedDay, items, undated, selected, archived, error, busy, ready, needsReload, pending, completion,
+  selectedDay, items, undated, selected, archived, error, busy, ready, needsReload, pending, completion,
   postponedDrafts, postponeDraft, resumeDraft, discardDraft,
   draftNeedsRecovery, reload, create, recoverDraft, repair, assign, rename, archive, restore, remove,
   complete, undo, cancelCompletion,
-  logicalDay, quantityAvailable, quantityHistoryMode, quantityAttempts, quantityAcknowledged,
+  logicalDay, quantityAvailable, quantityHistoryMode, quantityAttempts, quantityAcknowledged, quantityNotice,
   retryQuantityAttempt, discardQuantityAttempt,
-  readQuantityHistory, configureMetric, correctQuantityGoal, saveQuantityExecution, deleteQuantityExecution,
-} = usePlanner({ auth: useAuthStore(), client: getSupabase() })
+  readQuantityHistory, configureMetric, correctQuantityGoal, saveQuantityExecution, deleteQuantityExecution, changeQuantity,
+} = usePlanner({ auth, client: getSupabase() })
 
 const createDialog = ref(null)
 const deleteDialog = ref(null)
@@ -34,6 +36,24 @@ const quantity = computed(() => quantityAvailable.value ? {
 } : null)
 const config = ref(null)
 const configItem = computed(() => items.value.find(item => item.id === config.value?.id && !item.archived_at))
+const review = ref(null)
+const reviewedItem = computed(() => items.value.find(item => item.id === review.value?.taskId))
+
+async function reviewAttempt(id) {
+  if (blocked.value || !await reload() || !quantityAvailable.value) return
+  review.value = quantityAttempts.value.find(cmd => cmd.id === id && ['review', 'rejected'].includes(cmd.status)) ?? null
+}
+
+async function confirmAttempt(id, action, item, payload) {
+  let admitted = false
+  const saved = await changeQuantity(action, item, payload, id, () => { admitted = true })
+  if (!saved && admitted && review.value?.id === id) review.value = null
+  return saved
+}
+
+function saveConfiguration(item, payload, action, admitted) {
+  return action === 'correct_goal' ? correctQuantityGoal(item, payload, admitted) : configureMetric(item, payload, admitted)
+}
 
 function configure(item, goalOnly = false) {
   if (!blocked.value && quantityAvailable.value) config.value = { id: item.id, goalOnly }
@@ -81,6 +101,7 @@ watch(ready, value => {
     deleteTarget.value = null
     showArchive.value = false
     config.value = null
+    review.value = null
   }
 }, { flush: 'sync' })
 
@@ -95,13 +116,14 @@ function moveDay(offset) {
     <p class="text-slate-500">Створюйте разові завдання з датою або без неї й позначайте виконання.</p>
 
     <AuthAlert :message="error" />
+    <p v-if="quantityNotice" role="status" class="text-sm text-slate-700">{{ quantityNotice }}</p>
     <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="busy" @click="reload">
       Оновити список
     </button>
     <p v-if="busy" role="status" class="flex items-center gap-2"><AppSpinner /> Зберігаємо або завантажуємо…</p>
 
     <PlannerCreateTaskDialog
-      ref="createDialog" v-model:title="title" :ready="ready" :busy="busy" :disabled="needsReload"
+      ref="createDialog" :account-id="auth.user?.id" :ready="ready" :busy="busy" :disabled="needsReload"
       :pending="pending" :postponed-drafts="postponedDrafts" :draft-needs-recovery="draftNeedsRecovery" :error="error"
       :quantity-available="quantityAvailable"
       :create-task="create" :recover-draft="recoverDraft"
@@ -110,18 +132,25 @@ function moveDay(offset) {
 
     <section v-if="quantityAttempts.length" aria-label="Непідтверджені кількісні дії" class="space-y-2 rounded border border-amber-300 p-3">
       <h2 class="font-semibold">Непідтверджені дії</h2>
-      <p class="text-sm text-slate-600">Повтор перевірить ту саму дію без дублювання запису.</p>
+      <p class="text-sm text-slate-600">Повтор перевірить ту саму дію. У разі конфлікту введення збережеться для звірки.</p>
       <div v-for="attempt in quantityAttempts" :key="attempt.id" class="flex flex-wrap items-center gap-3 text-sm">
         <span>{{ items.find(item => item.id === attempt.taskId)?.title ?? 'Завдання недоступне' }}</span>
-        <button type="button" :disabled="blocked || !quantityAvailable" class="text-blue-700 underline"
+        <button v-if="['review', 'rejected'].includes(attempt.status)" type="button"
+          :disabled="blocked || !quantityAvailable" class="text-blue-700 underline"
+          @click="reviewAttempt(attempt.id)">{{ attempt.status === 'rejected' ? 'Виправити збережену дію' : 'Звірити збережену дію' }}</button>
+        <button v-else type="button" :disabled="blocked || !quantityAvailable" class="text-blue-700 underline"
           @click="retryQuantityAttempt(attempt.id)">Повторити збережену дію</button>
-        <button type="button" :disabled="busy" class="text-slate-700 underline" @click="discardAttempt(attempt.id)">Прибрати локальну спробу</button>
+        <button v-if="['review', 'rejected'].includes(attempt.status)" type="button" :disabled="busy"
+          class="text-slate-700 underline" @click="discardAttempt(attempt.id)">Прибрати локальну спробу</button>
       </div>
     </section>
+    <PlannerQuantityAttemptDialog v-if="review" :key="review.id" :command="review" :item="reviewedItem"
+      :busy="busy" :disabled="blocked || !quantityAvailable" :error="error" :today="logicalDay" :history="readQuantityHistory"
+      :confirm="confirmAttempt" :discard="discardQuantityAttempt" @close="review = null" />
 
     <PlannerQuantityConfigDialog v-if="configItem" :item="configItem" :goal-only="config.goalOnly"
       :disabled="blocked" :busy="busy" :pending="quantityAttempts.some(cmd => cmd.taskId === configItem.id)"
-      :error="error" :save="config.goalOnly ? correctQuantityGoal : configureMetric" @close="config = null" />
+      :error="error" :save="saveConfiguration" @close="config = null" />
 
     <PlannerCompletionDialog
       v-if="completion" :choice="completion" :busy="busy" :disabled="needsReload" :error="error"
@@ -186,7 +215,7 @@ function moveDay(offset) {
           Архів ({{ archived.length }})
         </button>
       </h2>
-      <div v-show="showArchive" id="planner-archive" class="mt-3">
+      <div v-if="showArchive" id="planner-archive" class="mt-3">
         <p v-if="!archived.length" class="text-slate-500">Немає архівованих завдань.</p>
         <ul v-else class="space-y-3">
           <PlannerTaskCard

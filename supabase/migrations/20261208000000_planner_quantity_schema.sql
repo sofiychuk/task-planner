@@ -1,14 +1,24 @@
 -- Keep bigint versions and UUIDs. An unconstrained numeric does not round on
 -- assignment, unlike numeric(p, 4). CHECKs validate the original scale.
 do $$
-declare c record;
+declare relation regclass;
+declare expression text;
+declare constraint_name name;
 begin
-    for c in
-        select conrelid::regclass as rel, conname from pg_catalog.pg_constraint
-        where conrelid in ('public.tasks'::regclass, 'public.task_occurrences'::regclass)
-          and contype = 'c' and pg_catalog.pg_get_constraintdef(oid) like '%target_min%'
+    foreach relation in array ARRAY['public.tasks'::regclass, 'public.task_occurrences'::regclass]
     loop
-        execute pg_catalog.format('alter table %s drop constraint %I', c.rel, c.conname);
+        foreach expression in array ARRAY[
+            '((target_min > 0) AND (target_max >= target_min))',
+            '((metric <> ''binary''::text) OR ((target_min = 1) AND (target_max = 1)))'
+        ] loop
+            -- Match the original predicates, not all checks mentioning a column.
+            -- Fail closed on missing/ambiguous schema rather than dropping a custom check.
+            select c.conname into strict constraint_name
+            from pg_catalog.pg_constraint c
+            where c.conrelid = relation and c.contype = 'c'
+                and pg_catalog.pg_get_expr(c.conbin, c.conrelid) = expression;
+            execute pg_catalog.format('alter table %s drop constraint %I', relation, constraint_name);
+        end loop;
     end loop;
 end;
 $$;
@@ -67,8 +77,18 @@ alter table public.task_executions
             and char_length(quantity_unit_label) between 1 and 120 and quantity_unit_label ~ '[^[:space:]]')
     );
 
-alter table public.user_settings add column quantity_history_mode text not null default 'simple'
-    check (quantity_history_mode in ('simple', 'detailed'));
+-- Separate the revision from legacy settings, which the owner can delete and
+-- recreate via table DML without resetting a Quantity settings revision.
+create table public.planner_quantity_preferences (
+    user_id uuid primary key references auth.users (id) on delete cascade,
+    history_mode text not null check (history_mode in ('simple', 'detailed')),
+    history_version bigint not null check (history_version > 0)
+);
+alter table public.planner_quantity_preferences enable row level security;
+revoke all on public.planner_quantity_preferences from public, anon, authenticated;
+grant select on public.planner_quantity_preferences to authenticated;
+create policy planner_quantity_preferences_owner on public.planner_quantity_preferences
+    for select to authenticated using ((select auth.uid()) = user_id);
 
 create table public.planner_quantity_goal_overrides (
     user_id uuid not null,
@@ -150,9 +170,13 @@ begin
                     or exists (select 1 from public.notes n where n.user_id = old.user_id and n.task_id = old.task_id)
                     or exists (select 1 from public.planner_quantity_goal_overrides g
                                where (g.user_id, g.task_id, g.occurrence_id) = (old.user_id, old.task_id, old.id))))
-               or (new.metric = old.metric and (
-                    new.metric <> 'count' or new.quantity_unit_id is not distinct from old.quantity_unit_id
-                    or row(new.target_min, new.target_max) is distinct from row(old.target_min, old.target_max))) then
+                or (new.metric = old.metric and (
+                     new.metric <> 'count' or new.quantity_unit_id is null
+                     or new.quantity_unit_id is not distinct from old.quantity_unit_id
+                     or row(new.target_min, new.target_max) is distinct from row(t.target_min, t.target_max)
+                     or exists (select 1 from public.notes n where n.user_id = old.user_id and n.task_id = old.task_id)
+                     or exists (select 1 from public.planner_quantity_goal_overrides g
+                                where (g.user_id, g.task_id, g.occurrence_id) = (old.user_id, old.task_id, old.id)))) then
                 raise exception 'Occurrence goal snapshot cannot be changed' using errcode = '23514';
             end if;
         end if;
@@ -253,7 +277,7 @@ as $$
     left join public.user_settings as s on s.user_id = p_account;
 $$;
 
--- Guard both APIs with the same execution UUID tombstones and date lock.
+-- Guard both APIs with the same execution UUID tombstones.
 alter function public.planner_mutate(uuid, text, uuid, text, text, date, uuid)
     rename to planner_mutate_binary_internal;
 revoke all on function public.planner_mutate_binary_internal(uuid, text, uuid, text, text, date, uuid)
@@ -270,14 +294,11 @@ begin
     if auth.uid() is null or p_account is distinct from auth.uid() or p_task_id is null then
         return 'unavailable';
     end if;
-    if p_action in ('assign', 'complete') and
+    if p_action = 'complete' and
        (p_day is null or p_day between date '0001-01-01' and date '9999-12-31') then
         select * into t from public.tasks where id = p_task_id and user_id = p_account for update;
         if t.kind = 'once' and t.metric = 'binary' then
-            if p_action = 'assign' and exists (
-                select 1 from public.task_executions e where e.user_id = p_account and e.task_id = t.id
-            ) then return 'conflict'; end if;
-            if p_action = 'complete' and exists (
+            if exists (
                 select 1 from public.planner_execution_receipts r
                 where r.task_id = t.id and r.execution_id = p_execution_id
             ) and not exists (

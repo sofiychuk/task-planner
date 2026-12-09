@@ -6,7 +6,7 @@ import { parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
 import { createClient } from '@supabase/supabase-js'
 import { usePlanner } from '../src/composables/usePlanner.js'
-import { completionChoices, createPlannerRepository, duplicateTaskDraft, formatCalendarDay, isCalendarDay, recoveryDraftId, stepCalendarDay } from '../src/lib/planner.js'
+import { completionChoices, createDraftFingerprint, createPlannerRepository, duplicateTaskDraft, formatCalendarDay, isCalendarDay, recoveryDraftId, stepCalendarDay } from '../src/lib/planner.js'
 import { deferred, flush, mountSfc, mountView } from './auth-test-utils.mjs'
 import { memoryStorage, plannerDatabase } from './planner-test-utils.mjs'
 
@@ -163,22 +163,23 @@ test('confirmed creation with failed refresh blocks writes until reload; replay 
 })
 
 test('dialog resets on open, blocks advanced settings and preserves input when save fails', async () => {
-  const title = ref('Previous draft')
   let success = false
   let recoveries = 0
   const managed = []
   const submissions = []
   const props = reactive({
     ready: true, busy: false, pending: null,
-    createTask: async day => { submissions.push({ title: title.value, day }); return success },
+    createTask: async (day, _quantity, intent) => { submissions.push({ title: intent.title, day }); return success },
     recoverDraft: async () => { recoveries += 1; return true },
     postponeDraft: () => { managed.push('postpone'); return true },
     discardDraft: id => { managed.push(id); return true },
   })
   const { state, unmount } = await mountSfc('../src/components/PlannerCreateTaskDialog.vue', {}, [
     'dialog', 'advanced', 'day', 'days', 'executionType', 'minimum', 'maximum',
-    'open', 'submit', 'returnToOnce', 'shownDay', 'managePending',
-  ], { defineModel: () => title, defineProps: () => props, defineExpose() {} })
+    'open', 'submit', 'returnToOnce', 'managePending', 'title', 'draftMoved',
+  ], { defineProps: () => props, defineExpose() {}, createDraftFingerprint })
+  const { title } = state
+  title.value = 'Previous draft'
   state.dialog.value = { open: false, showModal() { this.open = true }, close() { this.open = false } }
   state.advanced.value = { open: true }
   state.day.value = '2026-12-02'
@@ -190,7 +191,7 @@ test('dialog resets on open, blocks advanced settings and preserves input when s
   assert.equal(state.executionType.value, 'binary')
 
   title.value = 'Нова чернетка'
-  state.shownDay.value = '2026-12-04'
+  state.day.value = '2026-12-04'
   state.days.value = ['Середа', 'П’ятниця']
   await state.submit()
   await state.returnToOnce()
@@ -225,11 +226,18 @@ test('dialog resets on open, blocks advanced settings and preserves input when s
   assert.equal(state.dialog.value.open, false)
   await state.open(duplicateTaskDraft({ title: 'Оригінал', occurrence: { planned_day: '2026-12-04' } }))
   assert.equal(title.value, 'Оригінал (копія)')
-  assert.equal(state.shownDay.value, '')
+  assert.equal(state.day.value, '')
   assert.equal(submissions.length, 3, 'Opening a duplicate does not write')
   props.pending = { id: 'legacy', title: 'Legacy', day: null }
   props.draftNeedsRecovery = true
   assert.equal(recoveries, 0)
+  await state.submit()
+  assert.equal(recoveries, 0, 'a form for a fresh draft must not pick up foreign recovery')
+  assert.equal(state.draftMoved.value, true)
+  assert.equal(title.value, 'Оригінал (копія)')
+  assert.equal(state.dialog.value.open, true)
+  state.dialog.value.close()
+  await state.open()
   await state.submit()
   assert.equal(recoveries, 1)
   assert.equal(submissions.length, 3, 'Manual recovery must not use the ordinary retry')
@@ -388,13 +396,13 @@ test('actual PlannerView script/template renders selected task and persisted che
   const render = compile(parse(source).descriptor.template.content)
   async function mount() {
     const view = await mountView('PlannerView', reactive({ user: { id: 'A' } }), [
-      'title', 'selectedDay', 'undated', 'selected', 'archived', 'error', 'busy', 'ready', 'pending', 'needsReload',
+      'auth', 'selectedDay', 'undated', 'selected', 'archived', 'error', 'busy', 'ready', 'pending', 'needsReload',
       'draftNeedsRecovery', 'postponedDrafts', 'postponeDraft', 'resumeDraft', 'discardDraft',
       'reload', 'create', 'recoverDraft', 'repair', 'assign', 'rename', 'archive', 'restore',
       'remove', 'complete', 'cancelCompletion',
       'completion', 'handleCompletion', 'moveDay', 'formatCalendarDay', 'blocked', 'createDialog',
       'deleteDialog', 'deleteTarget', 'showArchive', 'duplicate', 'askDelete', 'cancelDelete', 'confirmDelete',
-      'quantityAvailable', 'quantityAttempts', 'quantity', 'configItem', 'configure',
+      'quantityAvailable', 'quantityAttempts', 'quantityNotice', 'quantity', 'configItem', 'configure', 'review',
     ], {
       getSupabase: () => db.client,
       usePlanner: options => usePlanner({ ...options, storage }),
@@ -414,6 +422,7 @@ test('actual PlannerView script/template renders selected task and persisted che
           PlannerCreateTaskDialog: () => h('button'),
           PlannerCompletionDialog: () => h('div', 'Вибір фактичного дня'),
           PlannerQuantityConfigDialog: () => h('div'),
+          PlannerQuantityAttemptDialog: () => h('div'),
           PlannerCalendarButton: (_, { slots }) => h('button', slots.default()),
           PlannerTaskCard,
         },
@@ -421,8 +430,7 @@ test('actual PlannerView script/template renders selected task and persisted che
     }
   }
   let view = await mount()
-  view.state.title.value = 'UI persistence'
-  await view.state.create()
+  await view.state.create('', null, { accountId: 'A', id: null, quantity: false, mode: 'new', title: 'UI persistence' })
   view.state.selectedDay.value = '2026-12-02'
   await view.state.assign(view.state.undated.value[0], '2026-12-02')
   let html = await view.html()

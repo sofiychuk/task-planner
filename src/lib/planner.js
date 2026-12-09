@@ -55,10 +55,54 @@ async function checked(query) {
   return data
 }
 
+// Quantity payloads are immutable in the journal. Pin the persisted Boolean
+// intent as well, since its draft slot is reread from localStorage.
+export const booleanDraftFingerprint = draft => !draft || draft.protocol === 2
+  ? null : JSON.stringify([draft.protocol, draft.title, draft.day ?? null])
+
+export const createDraftFingerprint = draft => draft?.protocol === 2
+  ? JSON.stringify([draft.title, draft.day ?? null, draft.quantity]) : booleanDraftFingerprint(draft)
+
+// Definitive for this HTTP request only; it did not check any earlier receipt.
+export const quantityHttpRejection = Symbol('quantityHttpRejection')
+
 export function createPlannerRepository(client, userId, { quantity = false } = {}) {
   if (!userId) throw new Error('Потрібна авторизація.')
   let quantityAvailable = false
-  let legacyOnly = !quantity
+  async function quantityCall(name, args, classifyRejection = false) {
+    const request = client.rpc(name, args)
+    // Installed PostgREST retries only GET/HEAD/OPTIONS, not mutation POSTs.
+    // Also explicitly disable retries: a later HTTP rejection may not settle
+    // an earlier hidden attempt. Unknown clients cannot prove single dispatch.
+    const singleAttempt = classifyRejection && typeof request.retry === 'function'
+    const { data, error } = await (singleAttempt ? request.retry(false) : request)
+    if (error?.code === 'PGRST202') quantityAvailable = false
+    // PostgREST rejected the JSON body, or PostgreSQL rejected its Unicode
+    // escape. Do not classify arbitrary HTTP statuses or thrown SDK errors.
+    if (singleAttempt && (error?.code === 'PGRST102'
+      || (error?.code === '22P05' && /unsupported Unicode escape sequence/i.test(error.message ?? '')))) return quantityHttpRejection
+    if (error) throw error
+    return data
+  }
+  async function probeQuantity() {
+    // These inputs cannot mutate data, even if a caller has a valid session.
+    const results = await Promise.all([
+      client.rpc('planner_mutate_v2', {
+        p_account: userId, p_action: null, p_task_id: null, p_request_id: null, p_version: null, p_payload: {},
+      }),
+      client.rpc('planner_quantity_history', {
+        p_account: userId, p_task_id: null, p_version: null, p_offset: 0, p_execution_id: null,
+      }),
+      client.rpc('planner_set_quantity_history_mode', { p_account: userId, p_mode: null, p_version: null }),
+    ])
+    const unexpected = results.find(({ error }) => error && error.code !== 'PGRST202')
+    if (unexpected) throw unexpected.error
+    if (results.some(({ error }) => error)) return false
+    if (results[0].data !== 'unavailable' || results[1].data !== null || results[2].data !== 'invalid') {
+      throw new Error('Не вдалося підтвердити доступ до Quantity.')
+    }
+    return true
+  }
   function mutate(action, item, fields = {}) {
     return checked(client.rpc('planner_mutate', {
       p_account: userId, p_action: action, p_task_id: item.id,
@@ -80,29 +124,55 @@ export function createPlannerRepository(client, userId, { quantity = false } = {
   }
 
   return {
-    async load() {
-      if (!legacyOnly) {
+    async load({ probe = false } = {}) {
+      if (quantity) {
+        if (probe) quantityAvailable = false
         const { data, error } = await client.rpc('planner_load_v2', { p_account: userId })
         if (!error) {
-          quantityAvailable = Boolean(data)
-          return data
+          if (!data) {
+            quantityAvailable = false
+            return null
+          }
+          if ((!probe && quantityAvailable) || await probeQuantity()) {
+            quantityAvailable = true
+            return data
+          }
         }
         // Never fall back on an ambiguous network, authorization or server error.
-        if (error.code !== 'PGRST202') throw error
-        legacyOnly = true
+        if (error && error.code !== 'PGRST202') throw error
+        quantityAvailable = false
       }
       return checked(client.rpc('planner_load', { p_account: userId }))
     },
     quantityAvailable: () => quantityAvailable,
-    quantityCommand: ({ action, taskId, id, version, payload }) => checked(client.rpc('planner_mutate_v2', {
-      p_account: userId, p_action: action, p_task_id: taskId, p_request_id: id,
+    async quantityTaskAbsent(taskId) {
+      const { data: sessionData, error: sessionError } = await client.auth.getSession()
+      const token = sessionData?.session?.access_token
+      if (sessionError || !token || sessionData.session.user?.id !== userId) return false
+      // An empty RLS result under another JWT is not proof. Verify and pin the
+      // same token on the table read, without the Planner list's business filters.
+      const { data: verified, error: authError } = await client.auth.getUser(token)
+      if (authError || verified?.user?.id !== userId) return false
+      const { data, error, status } = await client.from('tasks').select('id')
+        .eq('user_id', userId).eq('id', taskId).retry(false).setHeader('Authorization', `Bearer ${token}`)
+      if (error || status !== 200 || !Array.isArray(data) || data.length !== 0) return false
+      const latest = await client.auth.getSession()
+      return !latest.error && latest.data?.session?.user?.id === userId
+    },
+    quantityCommand: ({ action, taskId, id, version, payload }) => quantityCall('planner_mutate_v2', {
+      // Older v2 implementations reject the distinct action instead of
+      // silently ignoring the separate occurrence goal in the JSON.
+      p_account: userId, p_action: action === 'configure' && payload.plan_goal ? 'configure_plan_goal' : action,
+      p_task_id: taskId, p_request_id: id,
       p_version: version ?? null, p_payload: payload,
-    })),
-    quantityHistory: (item, offset = 0, executionId = null) => checked(client.rpc('planner_quantity_history', {
+    }, true),
+    quantityHistory: (item, offset = 0, executionId = null) => quantityCall('planner_quantity_history', {
       p_account: userId, p_task_id: item.id, p_version: item.planner_version,
       p_offset: offset, p_execution_id: executionId,
-    })),
-    quantityMode: mode => checked(client.rpc('planner_set_quantity_history_mode', { p_account: userId, p_mode: mode })),
+    }),
+    quantityMode: (mode, version) => quantityCall('planner_set_quantity_history_mode', {
+      p_account: userId, p_mode: mode, p_version: version,
+    }),
     async create(draft) {
       return mutate('create', draft, { ...titleFields(draft.title), ...dateFields(draft.day) })
     },

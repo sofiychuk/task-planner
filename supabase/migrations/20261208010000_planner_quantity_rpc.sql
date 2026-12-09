@@ -66,8 +66,9 @@ as $$
           and t.kind = 'once' and t.metric = 'count'
     )
     select case when doc is not null then doc || jsonb_build_object(
-        'settings', (doc->'settings') || jsonb_build_object('quantity_history_mode',
-            coalesce((select s.quantity_history_mode from public.user_settings s where s.user_id = p_account), 'simple')),
+        'settings', (doc->'settings') || jsonb_build_object(
+            'quantity_history_mode', coalesce(pref.history_mode, 'simple'),
+            'quantity_history_version', coalesce(pref.history_version, 0)::text),
         'items', coalesce((
             select jsonb_agg(item order by (item->>'created_at')::timestamptz, item->>'id') from (
                 select b || jsonb_build_object(
@@ -81,7 +82,7 @@ as $$
                 union all select item from quantity
             ) rows
         ), '[]'::jsonb)
-    ) end from legacy;
+    ) end from legacy left join public.planner_quantity_preferences pref on pref.user_id = p_account;
 $$;
 
 -- Version-bound pages: edits during browsing never silently skip or duplicate rows.
@@ -111,14 +112,20 @@ as $$
       and o.quantity_unit_id = t.quantity_unit_id;
 $$;
 
-create function public.planner_set_quantity_history_mode(p_account uuid, p_mode text)
-returns text language plpgsql volatile security invoker set search_path = ''
+create function public.planner_set_quantity_history_mode(p_account uuid, p_mode text, p_version text)
+returns text language plpgsql volatile security definer set search_path = ''
 as $$
 begin
     if auth.uid() is null or p_account is distinct from auth.uid() then return 'unavailable'; end if;
     if p_mode is null or p_mode not in ('simple', 'detailed') then return 'invalid'; end if;
-    insert into public.user_settings (user_id, quantity_history_mode) values (p_account, p_mode)
-    on conflict (user_id) do update set quantity_history_mode = excluded.quantity_history_mode;
+    if p_version = '0' then
+        insert into public.planner_quantity_preferences (user_id, history_mode, history_version)
+            values (p_account, p_mode, 1) on conflict do nothing;
+    else
+        update public.planner_quantity_preferences set history_mode = p_mode, history_version = history_version + 1
+            where user_id = p_account and history_version::text = p_version;
+    end if;
+    if not found then return 'conflict'; end if;
     return 'applied';
 end;
 $$;
@@ -140,6 +147,8 @@ declare
     v_metric text;
     v_min numeric;
     v_max numeric;
+    v_plan_min numeric;
+    v_plan_max numeric;
     v_step numeric;
     v_amount numeric;
     v_day date;
@@ -149,12 +158,13 @@ declare
     v_intent bytea;
     v_previous bytea;
     v_has_rows boolean;
+    v_has_dependencies boolean;
     v_replace_unit boolean;
     v_apply_goal boolean;
 begin
     if owner_id is null or p_account is distinct from owner_id or p_task_id is null then return 'unavailable'; end if;
     if p_request_id is null or p_action is null or p_action not in (
-        'create', 'repair', 'rename', 'assign', 'archive', 'restore', 'delete', 'configure',
+        'create', 'repair', 'rename', 'assign', 'archive', 'restore', 'delete', 'configure', 'configure_plan_goal',
         'correct_goal', 'add_execution', 'edit_execution', 'delete_execution'
     ) or p_payload is null or jsonb_typeof(p_payload) <> 'object' or octet_length(p_payload::text) > 16384 then
         return 'invalid';
@@ -167,9 +177,9 @@ begin
     if p_action in ('create', 'rename') and (
         jsonb_typeof(p_payload->'title') is distinct from 'string' or nullif(v_title, '') is null
     ) then return 'invalid'; end if;
-    if p_action in ('create', 'configure', 'correct_goal') then
+    if p_action in ('create', 'configure', 'configure_plan_goal', 'correct_goal') then
         if p_action = 'create' and v_metric is distinct from 'count' then return 'invalid'; end if;
-        if p_action = 'configure' and (v_metric is null or v_metric not in ('binary', 'count')) then return 'invalid'; end if;
+        if p_action in ('configure', 'configure_plan_goal') and (v_metric is null or v_metric not in ('binary', 'count')) then return 'invalid'; end if;
         if v_metric = 'count' or p_action = 'correct_goal' then
             v_min := public.planner_parse_quantity(nullif(p_payload->'target_min', 'null'::jsonb));
             v_max := public.planner_parse_quantity(nullif(p_payload->'target_max', 'null'::jsonb));
@@ -184,6 +194,23 @@ begin
             v_min := 1; v_max := 1;
         end if;
     end if;
+    if p_action = 'configure_plan_goal' then
+        if v_metric <> 'count' or p_payload ? 'apply_goal'
+            or jsonb_typeof(p_payload->'plan_goal') is distinct from 'object'
+            or not ((p_payload->'plan_goal') ? 'target_min' and (p_payload->'plan_goal') ? 'target_max') then
+            return 'invalid';
+        end if;
+        v_plan_min := public.planner_parse_quantity(nullif(p_payload->'plan_goal'->'target_min', 'null'::jsonb));
+        v_plan_max := public.planner_parse_quantity(nullif(p_payload->'plan_goal'->'target_max', 'null'::jsonb));
+        if not public.planner_valid_bounds(v_plan_min, v_plan_max, 'count') then return 'invalid'; end if;
+        v_apply_goal := true;
+    elsif p_payload ? 'plan_goal' then
+        return 'invalid';
+    else
+        -- Compatibility with previously persisted commands using apply_goal.
+        v_plan_min := v_min;
+        v_plan_max := v_max;
+    end if;
     if p_action in ('create', 'repair', 'assign', 'add_execution', 'edit_execution') and p_payload->>'day' is not null then
         if jsonb_typeof(p_payload->'day') <> 'string' or p_payload->>'day' !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' then
             return 'invalid';
@@ -196,7 +223,10 @@ begin
         if v_execution_id is null then return 'invalid'; end if;
         if p_action <> 'delete_execution' then
             v_amount := public.planner_parse_quantity(p_payload->'amount');
-            if v_amount is null or v_day is null then return 'invalid'; end if;
+            if v_amount is null or v_day is null or
+                (p_payload ? 'day_intent' and p_payload->>'day_intent' is distinct from 'today') then
+                return 'invalid';
+            end if;
         end if;
     end if;
 
@@ -236,7 +266,7 @@ begin
     select * into o from public.task_occurrences where user_id = owner_id and task_id = t.id and schedule_id is null;
     select exists (select 1 from public.task_executions x where x.user_id = owner_id and x.task_id = t.id)
         into v_has_rows;
-    if p_action in ('configure', 'repair', 'assign', 'correct_goal', 'add_execution', 'edit_execution', 'delete_execution') then
+    if p_action in ('configure', 'configure_plan_goal', 'repair', 'assign', 'correct_goal', 'add_execution', 'edit_execution', 'delete_execution') then
         if o.id is not null and (t.metric <> o.metric or t.quantity_unit_id is distinct from o.quantity_unit_id) then
             return 'incompatible_snapshot';
         end if;
@@ -252,18 +282,28 @@ begin
     end if;
 
     case p_action
-        when 'configure' then
-            if t.metric <> v_metric and (v_has_rows or exists (
+        when 'configure', 'configure_plan_goal' then
+            v_has_dependencies := exists (
                 select 1 from public.notes n where n.user_id = owner_id and n.task_id = t.id
             ) or exists (
                 select 1 from public.planner_quantity_goal_overrides g where g.user_id = owner_id and g.task_id = t.id
-            )) then return 'metric_has_history'; end if;
+            );
+            if t.metric <> v_metric and (v_has_rows or v_has_dependencies) then return 'metric_has_history'; end if;
             if v_apply_goal and (v_metric <> 'count' or o.id is null) then return 'invalid'; end if;
             if v_metric = 'count' then
-                v_replace_unit := t.quantity_unit_id is null or (not v_has_rows and t.quantity_unit_label is distinct from v_unit);
-                if v_has_rows and (t.quantity_unit_id is null or (t.quantity_unit_label is distinct from v_unit
-                       and p_payload->'acknowledge_unit_rename' is distinct from 'true'::jsonb)) then
-                    return 'confirm_unit_rename';
+                v_replace_unit := t.quantity_unit_id is null or p_payload->>'unit_change' = 'replace';
+                if t.metric = 'count' then
+                    if v_replace_unit then
+                        if v_has_rows or v_has_dependencies then return 'unit_has_history'; end if;
+                        if p_payload->>'unit_change' is distinct from 'replace' or v_apply_goal
+                            or not (p_payload ? 'target_min' and p_payload ? 'target_max') then return 'confirm_unit_replace'; end if;
+                    elsif t.quantity_unit_label is distinct from v_unit and
+                        p_payload->>'unit_change' is distinct from 'rename' then return 'confirm_unit_rename';
+                    end if;
+                end if;
+                if t.metric = 'count' and t.quantity_unit_id is not null and v_replace_unit is not true
+                    and not (p_payload ? 'step') then
+                    v_step := t.quantity_step;
                 end if;
                 v_unit_id := case when v_replace_unit then gen_random_uuid() else t.quantity_unit_id end;
             else
@@ -274,8 +314,7 @@ begin
                 where id = t.id and user_id = owner_id;
             if t.metric <> v_metric or v_replace_unit then
                 update public.task_occurrences set metric = v_metric,
-                    target_min = case when t.metric <> v_metric then v_min else target_min end,
-                    target_max = case when t.metric <> v_metric then v_max else target_max end,
+                    target_min = v_min, target_max = v_max,
                     quantity_unit_id = v_unit_id, quantity_unit_label = v_unit
                     where id = o.id and user_id = owner_id and task_id = t.id;
             end if;
@@ -310,6 +349,7 @@ begin
                 select public.planner_logical_day(v_instant, coalesce(s.time_zone, 'UTC'),
                     coalesce(s.logical_day_start, time '00:00')) into v_today
                 from (values (1)) seed(n) left join public.user_settings s on s.user_id = owner_id;
+                if p_payload->>'day_intent' = 'today' then v_day := v_today; end if;
                 if v_day > v_today then return 'choose_day:' || to_char(v_today, 'YYYY-MM-DD'); end if;
             end if;
             if p_action = 'add_execution' then
@@ -335,9 +375,9 @@ begin
     if p_action = 'correct_goal' and p_payload->'reset' = 'true'::jsonb then
         delete from public.planner_quantity_goal_overrides
             where user_id = owner_id and task_id = t.id and occurrence_id = o.id;
-    elsif p_action = 'correct_goal' or (p_action = 'configure' and v_apply_goal) then
+    elsif p_action = 'correct_goal' or (p_action in ('configure', 'configure_plan_goal') and v_apply_goal) then
         insert into public.planner_quantity_goal_overrides (user_id, task_id, occurrence_id, target_min, target_max)
-            values (owner_id, t.id, o.id, v_min, v_max)
+            values (owner_id, t.id, o.id, v_plan_min, v_plan_max)
         on conflict (user_id, task_id, occurrence_id) do update set target_min = excluded.target_min,
             target_max = excluded.target_max, corrected_at = excluded.corrected_at;
     end if;
@@ -353,8 +393,8 @@ $$;
 
 revoke all on function public.planner_parse_quantity(jsonb), public.planner_execution_json(public.task_executions),
     public.planner_load_v2(uuid), public.planner_quantity_history(uuid, uuid, text, integer, uuid),
-    public.planner_set_quantity_history_mode(uuid, text), public.planner_mutate_v2(uuid, text, uuid, uuid, text, jsonb)
+    public.planner_set_quantity_history_mode(uuid, text, text), public.planner_mutate_v2(uuid, text, uuid, uuid, text, jsonb)
     from public, anon, authenticated;
 grant execute on function public.planner_execution_json(public.task_executions), public.planner_load_v2(uuid),
-    public.planner_quantity_history(uuid, uuid, text, integer, uuid), public.planner_set_quantity_history_mode(uuid, text),
+    public.planner_quantity_history(uuid, uuid, text, integer, uuid), public.planner_set_quantity_history_mode(uuid, text, text),
     public.planner_mutate_v2(uuid, text, uuid, uuid, text, jsonb) to authenticated;

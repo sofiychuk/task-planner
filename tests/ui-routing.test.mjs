@@ -103,12 +103,12 @@ test('Dashboard, Planner and Settings render distinct content after normal navig
     views[name] = { render: await renderFor(`views/${name}`) }
   }
   views.PlannerView.setup = () => ({
-    error: '', busy: false, ready: true, pending: null, title: '', selectedDay: '2026-12-02',
+    auth, error: '', busy: false, ready: true, pending: null, selectedDay: '2026-12-02',
     undated: [], selected: [], archived: [], needsReload: false, blocked: false,
     draftNeedsRecovery: false, recoverDraft() {},
     postponedDrafts: [], postponeDraft() {}, resumeDraft() {}, discardDraft() {},
     completion: null, showArchive: false, deleteTarget: null,
-    quantityAvailable: false, quantityAttempts: [], configItem: null, quantity: null, configure() {},
+    quantityAvailable: false, quantityAttempts: [], quantityNotice: '', configItem: null, quantity: null, configure() {}, review: null,
     formatCalendarDay, reload() {}, create() {}, moveDay() {}, cancelDelete() {}, confirmDelete() {},
   })
   views.PlannerView.components = {
@@ -117,10 +117,11 @@ test('Dashboard, Planner and Settings render distinct content after normal navig
     PlannerCalendarButton: (_, { slots }) => h('button', slots.default()),
     PlannerCompletionDialog: () => h('dialog'),
     PlannerQuantityConfigDialog: () => h('dialog'),
+    PlannerQuantityAttemptDialog: () => h('dialog'),
     PlannerTaskCard: () => h('li'),
   }
   views.SettingsView.setup = () => ({
-    plannerQuantityEnabled: true, ready: true, busy: false, mode: 'simple', selected: 'simple', saved: false, error: '', save() {},
+    plannerQuantityEnabled: true, available: true, ready: true, busy: false, mode: 'simple', selected: 'simple', saved: false, error: '', save() {},
   })
   views.SettingsView.components = authComponents
   const router = await routerWith(auth, views)

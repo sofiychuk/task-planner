@@ -105,6 +105,8 @@ try {
   const legacy = randomUUID()
   const legacyOccurrence = randomUUID()
   const legacyExecution = randomUUID()
+  const legacyZeroTask = randomUUID()
+  const legacyZeroExecution = randomUUID()
   const legacyMissing = randomUUID()
   const legacyResumable = randomUUID()
   const legacyDeleted = randomUUID()
@@ -121,12 +123,24 @@ try {
     (id,user_id,task_id,occurrence_id,metric,result_amount,logical_day,performed_at)
     values ($1,$2,$3,$4,'binary',1,'2025-02-03','2025-02-03T12:00:00Z')`,
     [legacyExecution, a, legacy, legacyOccurrence])
+  await admin.query("insert into public.tasks (id,user_id,title) values ($1,$2,'Legacy Boolean zero')", [legacyZeroTask, a])
+  await admin.query('insert into public.task_occurrences (id,user_id,task_id,planned_day) values ($1,$2,$1,$3)',
+    [legacyZeroTask, a, '2025-02-01'])
+  await admin.query(`insert into public.task_executions
+    (id,user_id,task_id,occurrence_id,metric,result_amount,logical_day,performed_at)
+    values ($1,$2,$3,$3,'binary',0,'2025-02-03','2025-02-03T18:00:00Z')`, [legacyZeroExecution, a, legacyZeroTask])
   await migration(admin, '20261206000000_manage_planner_tasks')
 
   const owner = await connect('authenticated', a)
   const tab = await connect('authenticated', a)
   const foreign = await connect('authenticated', b)
   const anon = await connect('anon')
+  const readZero = () => scalar(admin, `select to_jsonb(e) - '{quantity_unit_id,quantity_unit_label}'::text[] as value
+    from public.task_executions e where e.id=$1`, [legacyZeroExecution])
+  const zeroBefore = await readZero()
+  const assignZeroTask = (v, day) => mutate(owner, a, 'assign', legacyZeroTask, { version: v, day })
+  assert.equal(await assignZeroTask('0', '2025-02-02'), 'applied')
+  assert.deepEqual(await readZero(), zeroBefore)
   if (process.argv.includes('--quantity')) {
     const legacyCount = randomUUID()
     const legacyDuration = randomUUID()
@@ -139,10 +153,42 @@ try {
     await admin.query(`insert into public.task_executions (id,user_id,task_id,metric,result_amount,logical_day)
       values ($1,$2,$3,'count',9223372036854775807,'2025-02-03')`, [countExecution, a, legacyCount])
     const before = await load(owner, a)
+    await admin.query("alter table public.tasks add constraint unrelated_goal_check check (target_min::text <> '7')")
+    const unrelatedCheck = () => scalar(admin, `select pg_get_constraintdef(oid) as value from pg_constraint
+      where conrelid='public.tasks'::regclass and conname='unrelated_goal_check'`)
+    const unrelatedBefore = await unrelatedCheck()
+    assert.match(unrelatedBefore, /target_min/)
+    const checkStillEnforced = () => assert.rejects(admin.query(
+      "insert into public.tasks (user_id,title,metric,target_min,target_max) values ($1,'CHECK proof','count',7,8)", [a]),
+    { code: '23514', constraint: 'unrelated_goal_check' })
+    await checkStillEnforced()
+    await admin.query('begin')
+    try {
+      await admin.query('alter table public.tasks add constraint ambiguous_goal_check check (target_min > 0 and target_max >= target_min)')
+      await assert.rejects(admin.query(await migrationSql('20261208000000_planner_quantity_schema')), { code: 'P0003' })
+    } finally { await admin.query('rollback') }
+    assert.deepEqual((await load(owner, a)).items, before.items, 'ambiguity must not change the legacy schema or rows')
     await migration(admin, '20261208000000_planner_quantity_schema')
     assert.deepEqual((await load(owner, a)).items, before.items, 'v1 load shape and Boolean data after schema-only deploy')
+    assert.equal(await unrelatedCheck(), unrelatedBefore)
+    await checkStillEnforced()
+    assert.equal(await scalar(admin, "select to_regprocedure('public.planner_load_v2(uuid)') is null as value"), true)
+    assert.equal(await assignZeroTask('1', '2025-02-03'), 'applied')
+    const beforeV2 = await load(owner, a)
     await migration(admin, '20261208010000_planner_quantity_rpc')
-    assert.deepEqual((await load(owner, a)).items, before.items, 'v1 load shape after v2 deploy')
+    assert.deepEqual((await load(owner, a)).items, beforeV2.items, 'v1 load shape after v2 deploy')
+    assert.equal(await unrelatedCheck(), unrelatedBefore)
+    await checkStillEnforced()
+    assert.equal(await assignZeroTask('2', '2025-02-04'), 'applied')
+    assert.deepEqual(await readZero(), zeroBefore)
+    const zeroV2 = (await scalar(owner, 'select public.planner_load_v2($1) as value', [a]))
+      .items.find(row => row.id === legacyZeroTask)
+    assert.equal(zeroV2.execution, null)
+    assert.equal(zeroV2.has_executions, true)
+    assert.equal(zeroV2.occurrence.planned_day, '2025-02-04')
+    assert.equal(zeroV2.occurrence.original_day, '2025-02-01')
+    assert.equal(await scalar(owner, `select public.planner_mutate_v2($1,'configure',$2,$3,'3',
+      '{"metric":"count","unit_label":"kg"}'::jsonb) as value`, [a, legacyZeroTask, randomUUID()]), 'metric_has_history')
     assert.equal(await scalar(admin, 'select result_amount::text as value from public.task_executions where id=$1', [countExecution]),
       '9223372036854775807')
     assert.equal(await scalar(admin, 'select target_max::text as value from public.tasks where id=$1', [legacyDuration]),

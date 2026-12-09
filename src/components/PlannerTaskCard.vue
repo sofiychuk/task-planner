@@ -68,7 +68,7 @@ function toggle(event) {
         Відновити створення без дубліката
       </button>
       <PlannerTaskDate
-        v-else-if="item.occurrence && !item.execution && !item.has_executions && (item.metric !== 'count' || item.execution_count === '0')"
+        v-else-if="item.occurrence && !item.execution && (item.metric !== 'count' || item.execution_count === '0')"
         :key="item.planner_version" :occurrence-id="item.occurrence.id" :planned-day="item.occurrence.planned_day"
         :disabled="disabled || item.snapshot_compatible === false" :save-date="day => assign(item, day)"
       />

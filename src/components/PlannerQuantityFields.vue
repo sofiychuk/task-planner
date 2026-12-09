@@ -19,7 +19,8 @@ defineProps({ goalOnly: Boolean, disabled: Boolean })
     </div>
     <label class="block">
       <span class="block text-sm font-medium">Тип цілі</span>
-      <select v-model="fields.mode" class="w-full rounded border border-slate-300 p-2">
+      <select v-model="fields.mode" required class="w-full rounded border border-slate-300 p-2">
+        <option disabled value="">Оберіть ціль</option>
         <option value="none">Без цілі</option>
         <option value="range">Діапазон</option>
         <option value="exact">Точне значення</option>
