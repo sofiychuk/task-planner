@@ -31,7 +31,12 @@ export function completionChoices(plannedDay, today) {
 }
 
 export function duplicateTaskDraft(item) {
-  return { title: `${item.title} (копія)`, day: '' }
+  const draft = { title: `${item.title} (копія)`, day: '' }
+  if (item.metric === 'count' && item.quantity_unit_id) draft.quantity = {
+    metric: 'count', unit_label: item.quantity_unit_label, step: item.quantity_step,
+    target_min: item.target_min, target_max: item.target_max,
+  }
+  return draft
 }
 
 export async function recoveryDraftId(account, draftId) {
@@ -50,8 +55,10 @@ async function checked(query) {
   return data
 }
 
-export function createPlannerRepository(client, userId) {
+export function createPlannerRepository(client, userId, { quantity = false } = {}) {
   if (!userId) throw new Error('Потрібна авторизація.')
+  let quantityAvailable = false
+  let legacyOnly = !quantity
   function mutate(action, item, fields = {}) {
     return checked(client.rpc('planner_mutate', {
       p_account: userId, p_action: action, p_task_id: item.id,
@@ -73,7 +80,29 @@ export function createPlannerRepository(client, userId) {
   }
 
   return {
-    load: () => checked(client.rpc('planner_load', { p_account: userId })),
+    async load() {
+      if (!legacyOnly) {
+        const { data, error } = await client.rpc('planner_load_v2', { p_account: userId })
+        if (!error) {
+          quantityAvailable = Boolean(data)
+          return data
+        }
+        // Never fall back on an ambiguous network, authorization or server error.
+        if (error.code !== 'PGRST202') throw error
+        legacyOnly = true
+      }
+      return checked(client.rpc('planner_load', { p_account: userId }))
+    },
+    quantityAvailable: () => quantityAvailable,
+    quantityCommand: ({ action, taskId, id, version, payload }) => checked(client.rpc('planner_mutate_v2', {
+      p_account: userId, p_action: action, p_task_id: taskId, p_request_id: id,
+      p_version: version ?? null, p_payload: payload,
+    })),
+    quantityHistory: (item, offset = 0, executionId = null) => checked(client.rpc('planner_quantity_history', {
+      p_account: userId, p_task_id: item.id, p_version: item.planner_version,
+      p_offset: offset, p_execution_id: executionId,
+    })),
+    quantityMode: mode => checked(client.rpc('planner_set_quantity_history_mode', { p_account: userId, p_mode: mode })),
     async create(draft) {
       return mutate('create', draft, { ...titleFields(draft.title), ...dateFields(draft.day) })
     },

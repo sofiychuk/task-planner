@@ -108,6 +108,7 @@ test('Dashboard, Planner and Settings render distinct content after normal navig
     draftNeedsRecovery: false, recoverDraft() {},
     postponedDrafts: [], postponeDraft() {}, resumeDraft() {}, discardDraft() {},
     completion: null, showArchive: false, deleteTarget: null,
+    quantityAvailable: false, quantityAttempts: [], configItem: null, quantity: null, configure() {},
     formatCalendarDay, reload() {}, create() {}, moveDay() {}, cancelDelete() {}, confirmDelete() {},
   })
   views.PlannerView.components = {
@@ -115,15 +116,20 @@ test('Dashboard, Planner and Settings render distinct content after normal navig
     PlannerCreateTaskDialog: () => h('button'),
     PlannerCalendarButton: (_, { slots }) => h('button', slots.default()),
     PlannerCompletionDialog: () => h('dialog'),
+    PlannerQuantityConfigDialog: () => h('dialog'),
     PlannerTaskCard: () => h('li'),
   }
+  views.SettingsView.setup = () => ({
+    plannerQuantityEnabled: true, ready: true, busy: false, mode: 'simple', selected: 'simple', saved: false, error: '', save() {},
+  })
+  views.SettingsView.components = authComponents
   const router = await routerWith(auth, views)
   const renderShell = await mountShell(t, auth, router)
 
   for (const [path, destination, heading, content] of [
     ['/missing-page', '/', 'Dashboard', 'Тут буде загальна статистика та прогрес.'],
     ['/planner', '/planner', 'Мої завдання', 'Обраний день'],
-    ['/settings', '/settings', 'Settings', 'Тут будуть налаштування користувача.'],
+    ['/settings', '/settings', 'Налаштування', 'Історія кількісних виконань'],
     ['/login?redirect=%2Fplanner', '/planner', 'Мої завдання', 'Без дати'],
   ]) {
     await router.push(path)

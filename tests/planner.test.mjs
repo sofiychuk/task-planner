@@ -29,10 +29,10 @@ const PlannerTaskDate = {
 }
 
 const PlannerTaskCard = {
-  props: ['item', 'disabled', 'assign', 'rename', 'duplicationBlocked'],
+  props: ['item', 'disabled', 'assign', 'rename', 'duplicationBlocked', 'quantity'],
   emits: ['toggle', 'repair', 'archive', 'restore', 'duplicate', 'delete'],
   setup: () => ({ editing: null, title: '', formatCalendarDay, isCalendarDay, toggle() {}, startRename() {}, emit() {} }),
-  components: { PlannerTaskDate },
+  components: { PlannerTaskDate, PlannerQuantityPanel: () => h('div') },
   render: compile(parse(cardSource).descriptor.template.content),
 }
 
@@ -394,6 +394,7 @@ test('actual PlannerView script/template renders selected task and persisted che
       'remove', 'complete', 'cancelCompletion',
       'completion', 'handleCompletion', 'moveDay', 'formatCalendarDay', 'blocked', 'createDialog',
       'deleteDialog', 'deleteTarget', 'showArchive', 'duplicate', 'askDelete', 'cancelDelete', 'confirmDelete',
+      'quantityAvailable', 'quantityAttempts', 'quantity', 'configItem', 'configure',
     ], {
       getSupabase: () => db.client,
       usePlanner: options => usePlanner({ ...options, storage }),
@@ -412,6 +413,7 @@ test('actual PlannerView script/template renders selected task and persisted che
           AppSpinner: () => h('span'),
           PlannerCreateTaskDialog: () => h('button'),
           PlannerCompletionDialog: () => h('div', 'Вибір фактичного дня'),
+          PlannerQuantityConfigDialog: () => h('div'),
           PlannerCalendarButton: (_, { slots }) => h('button', slots.default()),
           PlannerTaskCard,
         },

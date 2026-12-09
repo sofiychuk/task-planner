@@ -1,12 +1,17 @@
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import { completionChoices, createPlannerRepository, isCalendarDay, recoveryDraftId } from '../lib/planner.js'
+import { quantityDecimal } from '../lib/planner-quantity.js'
+import { plannerQuantityEnabled } from '../lib/planner-features.js'
 
-const applied = result => result === 'applied' || result === 'unchanged'
+const applied = result => ['applied', 'unchanged', 'replayed'].includes(result)
 const refreshError = 'Не вдалося оновити список. Оновіть його перед наступною дією.'
 const snapshotError = 'Збережені параметри планування не відповідають завданню. Історію не змінено.'
 const draftProtocol = 1
+const quantityDraftProtocol = 2
+const modernDraft = draft => [draftProtocol, quantityDraftProtocol].includes(draft.protocol)
+const quantityDraft = draft => draft.protocol === quantityDraftProtocol
 
-export function usePlanner({ auth, client, storage = globalThis.localStorage }) {
+export function usePlanner({ auth, client, storage = globalThis.localStorage, enableQuantity = plannerQuantityEnabled }) {
   const title = ref('')
   const selectedDay = ref('')
   const items = ref([])
@@ -18,6 +23,11 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
   const postponedDrafts = ref([])
   const draftNeedsRecovery = ref(false)
   const completion = ref(null)
+  const logicalDay = ref('')
+  const quantityAvailable = ref(false)
+  const quantityHistoryMode = ref('simple')
+  const quantityAttempts = ref([])
+  const quantityAcknowledged = ref(null)
   let completionAttempt
   let generation = 0
   let repository
@@ -30,15 +40,19 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
   const archived = computed(() => items.value.filter(item => item.archived_at)
     .sort((a, b) => Date.parse(b.archived_at) - Date.parse(a.archived_at)))
 
+  const quantityCreatePrefix = () => storageKey.replace('planner:pending:', 'planner:quantity-create:')
+  const draftKey = draft => `${quantityDraft(draft) ? quantityCreatePrefix() : storageKey}:${draft.id}`
+
   function draftEntries() {
     const keys = Array.from({ length: storage.length ?? 0 }, (_, i) => storage.key(i))
-      .filter(key => key?.startsWith(`${storageKey}:`))
+      .filter(key => key?.startsWith(`${storageKey}:`) || key?.startsWith(`${quantityCreatePrefix()}:`))
     const drafts = []
     for (const key of [...keys.sort(), storageKey]) {
       const raw = storage.getItem(key)
       try {
         const saved = JSON.parse(raw ?? 'null')
-        if (saved && typeof saved.id === 'string' && typeof saved.title === 'string') drafts.push({ key, saved })
+        if (saved && typeof saved.id === 'string' && typeof saved.title === 'string'
+          && (key.startsWith(`${quantityCreatePrefix()}:`) === quantityDraft(saved))) drafts.push({ key, saved })
       } catch {
         // Leave a malformed slot untouched; it must not block other drafts.
       }
@@ -52,7 +66,7 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
     const byId = new Map()
     for (const entry of entries) {
       const { key, saved: { id } } = entry
-      if (!replaced.has(id) && (!byId.has(id) || key === `${storageKey}:${id}`)) byId.set(id, entry)
+      if (!replaced.has(id) && (!byId.has(id) || key === draftKey(entry.saved))) byId.set(id, entry)
     }
     const current = [...byId.values()]
     postponedDrafts.value = current.filter(({ saved }) => saved.postponed).map(({ saved }) => saved)
@@ -60,7 +74,7 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
   }
 
   function replacedIds(draft) {
-    return draft.protocol === draftProtocol && Array.isArray(draft.replacedIds)
+    return modernDraft(draft) && Array.isArray(draft.replacedIds)
       ? draft.replacedIds.filter(id => typeof id === 'string')
       : []
   }
@@ -72,14 +86,14 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
   }
 
   function persistDraft(draft) {
-    storage.setItem(`${storageKey}:${draft.id}`, JSON.stringify(draft))
+    storage.setItem(draftKey(draft), JSON.stringify(draft))
     setPending(draft)
   }
 
   function deleteStoredDraft(draft) {
     const ancestors = new Set(replacedIds(draft))
     const entries = draftEntries()
-    const canonicalKey = `${storageKey}:${draft.id}`
+    const canonicalKey = draftKey(draft)
     // The replacement suppresses older copies until they are removed.
     for (const { key, saved } of entries) {
       if (ancestors.has(saved.id)) storage.removeItem(key)
@@ -114,7 +128,7 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
       else {
         const updated = { ...entry.saved, postponed: action === 'postpone' }
         if (action === 'resume') persistDraft(updated)
-        else storage.setItem(`${storageKey}:${id}`, JSON.stringify(updated))
+        else storage.setItem(draftKey(updated), JSON.stringify(updated))
       }
       if (action !== 'resume' && pending.value?.id === id) setPending(null)
       readDrafts()
@@ -134,11 +148,15 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
     if (version !== generation) return false
     if (!result || !isCalendarDay(result.logical_day)) throw new Error(refreshError)
     items.value = result.items
+    logicalDay.value = result.logical_day
+    quantityAvailable.value = repo.quantityAvailable()
+    quantityHistoryMode.value = result.settings?.quantity_history_mode === 'detailed' ? 'detailed' : 'simple'
     if (!selectedDay.value) selectedDay.value = result.logical_day
     ready.value = true
     needsReload.value = false
     const draft = pending.value
-    if (draft && result.items.some(item => item.id === draft.id && item.occurrence && item.snapshot_compatible)) {
+    if (draft && !quantityDraft(draft) && result.items.some(item => item.id === draft.id
+      && item.metric === 'binary' && item.occurrence && item.snapshot_compatible)) {
       clearDraft(draft)
     }
     return true
@@ -172,6 +190,7 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
   function reload() {
     return run(async (repo, version) => {
       try {
+        readQuantityAttempts()
         const drafts = readDrafts().filter(({ saved }) => !saved.postponed)
         if (!drafts.some(({ saved }) => saved.id === pending.value?.id) && (pending.value || drafts.length)) {
           setPending(drafts[0]?.saved ?? null)
@@ -183,7 +202,7 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
     }, refreshError, { loading: true })
   }
 
-  async function submitDraft(day, recover) {
+  async function submitDraft(day, recover, config = null) {
     return run(async (repo, version) => {
       let draft = pending.value
       if (recover) {
@@ -200,7 +219,9 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
         }
         if (replacement) setPending(replacement)
         else persistDraft({
-          id, title: source.title, day: source.day ?? null, protocol: draftProtocol,
+          id, title: source.title, day: source.day ?? null,
+          protocol: quantityDraft(source) ? quantityDraftProtocol : draftProtocol,
+          ...(quantityDraft(source) && { quantity: source.quantity }),
           replacedIds: [...replacedIds(source), source.id],
         })
         draft = pending.value
@@ -217,14 +238,29 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
         const text = title.value.trim()
         if (!text) throw new Error('Введіть назву завдання.')
         if (day && !isCalendarDay(day)) throw new Error('Оберіть коректну дату.')
-        draft = { id: crypto.randomUUID(), title: text, day: day || null, protocol: draftProtocol }
+        if (config && !quantityAvailable.value) throw new Error('Кількісний облік ще недоступний.')
+        draft = {
+          id: crypto.randomUUID(), title: text, day: day || null,
+          protocol: config ? quantityDraftProtocol : draftProtocol,
+          ...(config && { quantity: config }),
+        }
         persistDraft(draft)
       }
       let result
       try {
-        result = draft.protocol === draftProtocol
-          ? await repo.create(draft)
-          : await repo.resumeCreate(draft, items.value.find(item => item.id === draft.id))
+        if (quantityDraft(draft)) {
+          if (!quantityAvailable.value) {
+            error.value = 'Кількісний облік ще недоступний. Чернетку збережено.'
+            return false
+          }
+          result = await repo.quantityCommand({
+            action: 'create', taskId: draft.id, id: draft.id,
+            payload: { ...draft.quantity, title: draft.title, day: draft.day },
+          })
+        } else {
+          result = modernDraft(draft) ? await repo.create(draft)
+            : await repo.resumeCreate(draft, items.value.find(item => item.id === draft.id))
+        }
       } catch {
         if (version !== generation) return false
         const loaded = await sync(repo, version)
@@ -235,7 +271,7 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
         return false
       }
       if (version !== generation) return false
-      if (result === 'draft_missing' || result === 'creation_consumed') {
+      if (result === 'draft_missing' || result === 'creation_consumed' || result === 'request_conflict') {
         draftNeedsRecovery.value = true
         throw new Error('Попереднє створення не можна відновити за тим самим UUID. Текст чернетки збережено.')
       }
@@ -252,7 +288,7 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
     }, 'Не вдалося створити завдання.')
   }
 
-  const create = (day = '') => submitDraft(day, false)
+  const create = (day = '', config = null) => submitDraft(day, false, config)
   const recoverDraft = () => submitDraft('', true)
 
   async function write(repo, version, change, matches = () => false) {
@@ -286,22 +322,136 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
     (repo, version) => write(repo, version, change, matches),
     'Не вдалося зберегти зміну.',
   )
-  const repair = item => mutation(
+  const quantityAttemptPrefix = () => `${storageKey.replace('planner:pending:', 'planner:quantity-attempt:')}:`
+
+  function readQuantityAttempts() {
+    const prefix = quantityAttemptPrefix()
+    const found = []
+    for (let i = 0; i < (storage.length ?? 0); i += 1) {
+      const key = storage.key(i)
+      if (!key?.startsWith(prefix)) continue
+      try {
+        const cmd = JSON.parse(storage.getItem(key))
+        if (cmd && key === prefix + cmd.id && typeof cmd.taskId === 'string' && typeof cmd.action === 'string') found.push(cmd)
+      } catch {
+        // Do not let a malformed slot prevent using the other drafts.
+      }
+    }
+    quantityAttempts.value = found
+    return found
+  }
+
+  async function sendQuantity(repo, version, cmd) {
+    let result
+    try {
+      result = await repo.quantityCommand(cmd)
+    } catch {
+      if (version !== generation) return false
+      const loaded = await sync(repo, version)
+      if (version === generation) error.value = 'Запит не підтверджено. Повторіть збережену дію, а не створюйте нову.'
+        + (loaded ? '' : ` ${refreshError}`)
+      return false
+    }
+    if (version !== generation) return false
+    // An auth/account mismatch can also produce unavailable. Only discard this
+    // attempt once an owner-scoped reload proves whether the target exists.
+    const loaded = await sync(repo, version)
+    if (version !== generation) return false
+    if (result === 'unavailable' && (!loaded || items.value.some(row => row.id === cmd.taskId))) {
+      error.value = 'Дія недоступна. Збережену спробу можна повторити після оновлення.'
+      return false
+    }
+    storage.removeItem(quantityAttemptPrefix() + cmd.id)
+    readQuantityAttempts()
+    if (applied(result) || (result === 'unavailable' && loaded && cmd.action === 'delete')) {
+      quantityAcknowledged.value = cmd
+      if (!loaded) error.value = `Зміну збережено. ${refreshError}`
+      return true
+    }
+    if (result?.startsWith('choose_day:')) {
+      logicalDay.value = result.slice('choose_day:'.length)
+      error.value = 'Оберіть день не пізніше поточного логічного дня.'
+    } else error.value = {
+      invalid: 'Перевірте значення та дату.',
+      incompatible_snapshot: snapshotError,
+      metric_has_history: 'Метрику не можна змінити, поки є виконання або інші залежні історичні дані.',
+      execution_consumed: 'Цей запис уже видалено. Щоб додати інший, підтвердьте новий запис.',
+      confirm_unit_rename: 'Підтвердьте перейменування одиниці без конвертації.',
+    }[result] ?? (loaded ? 'Дані змінилися. Звірте актуальний стан перед повтором.' : refreshError)
+    return false
+  }
+
+  function changeQuantity(action, item, payload = {}) {
+    return run((repo, version) => {
+      if (!quantityAvailable.value) throw new Error('Кількісний облік ще недоступний.')
+      if (readQuantityAttempts().some(cmd => cmd.taskId === item.id)) {
+        throw new Error('Спершу підтвердьте результат попередньої збереженої дії для цього завдання.')
+      }
+      const cmd = { id: crypto.randomUUID(), taskId: item.id, action, version: item.planner_version, payload }
+      storage.setItem(quantityAttemptPrefix() + cmd.id, JSON.stringify(cmd))
+      readQuantityAttempts()
+      return sendQuantity(repo, version, cmd)
+    }, 'Не вдалося зберегти кількісні дані.')
+  }
+
+  function retryQuantityAttempt(id) {
+    return run((repo, version) => {
+      if (!quantityAvailable.value) return false
+      const cmd = readQuantityAttempts().find(row => row.id === id)
+      return cmd ? sendQuantity(repo, version, cmd) : false
+    }, 'Не вдалося підтвердити дію.')
+  }
+
+  function discardQuantityAttempt(id) {
+    if (busy.value || !repository) return false
+    try {
+      storage.removeItem(quantityAttemptPrefix() + id)
+      readQuantityAttempts()
+      return true
+    } catch {
+      error.value = 'Не вдалося прибрати локальну спробу.'
+      return false
+    }
+  }
+
+  async function readQuantityHistory(item, offset = 0, id = null) {
+    const version = generation
+    if (!repository || !quantityAvailable.value) return null
+    const result = await repository.quantityHistory(item, offset, id)
+    return version === generation ? result : null
+  }
+
+  const configureMetric = (item, payload) => changeQuantity('configure', item, payload)
+  const correctQuantityGoal = (item, payload) => changeQuantity('correct_goal', item, payload)
+  function saveQuantityExecution(item, raw, day, id = null) {
+    if (!isCalendarDay(day)) { error.value = 'Оберіть фактичний день.'; return false }
+    let amount
+    try { amount = quantityDecimal(raw) } catch (cause) { error.value = cause.message; return false }
+    return changeQuantity(id ? 'edit_execution' : 'add_execution', item, { execution_id: id ?? crypto.randomUUID(), amount, day })
+  }
+  const deleteQuantityExecution = (item, id) => changeQuantity('delete_execution', item, { execution_id: id })
+
+  const repair = item => item.metric === 'count' ? changeQuantity('repair', item, { day: null }) : mutation(
     repo => repo.repair(item, pending.value?.id === item.id ? pending.value.day : null),
     rows => Boolean(rows.find(row => row.id === item.id)?.occurrence),
   )
   const rename = (item, text) => {
     if (!text.trim()) { error.value = 'Введіть назву завдання.'; return false }
+    if (item.metric === 'count') return changeQuantity('rename', item, { title: text.trim() })
     return mutation(repo => repo.rename(item, text), rows => rows.find(row => row.id === item.id)?.title === text.trim())
   }
   const assign = (item, day) => {
     if (day && !isCalendarDay(day)) { error.value = 'Оберіть коректну дату.'; return false }
+    if (item.metric === 'count') return changeQuantity('assign', item, { day: day || null })
     return mutation(repo => repo.assign(item, day),
       rows => rows.find(row => row.id === item.id)?.occurrence?.planned_day === (day || null))
   }
-  const archive = item => mutation(repo => repo.archive(item), rows => Boolean(rows.find(row => row.id === item.id)?.archived_at))
-  const restore = item => mutation(repo => repo.restore(item), rows => rows.find(row => row.id === item.id)?.archived_at === null)
-  const remove = item => mutation(repo => repo.remove(item), rows => !rows.some(row => row.id === item.id))
+  const archive = item => item.metric === 'count' ? changeQuantity('archive', item)
+    : mutation(repo => repo.archive(item), rows => Boolean(rows.find(row => row.id === item.id)?.archived_at))
+  const restore = item => item.metric === 'count' ? changeQuantity('restore', item)
+    : mutation(repo => repo.restore(item), rows => rows.find(row => row.id === item.id)?.archived_at === null)
+  const remove = item => item.metric === 'count' ? changeQuantity('delete', item)
+    : mutation(repo => repo.remove(item), rows => !rows.some(row => row.id === item.id))
   const undo = item => mutation(repo => repo.undo(item), rows => rows.find(row => row.id === item.id)?.execution === null)
 
   function cancelCompletion() {
@@ -341,6 +491,11 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
     repository = null
     items.value = []
     selectedDay.value = ''
+    logicalDay.value = ''
+    quantityAvailable.value = false
+    quantityHistoryMode.value = 'simple'
+    quantityAttempts.value = []
+    quantityAcknowledged.value = null
     title.value = ''
     pending.value = null
     postponedDrafts.value = []
@@ -351,7 +506,7 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
     needsReload.value = false
     error.value = ''
     if (!userId) return
-    repository = createPlannerRepository(client, userId)
+    repository = createPlannerRepository(client, userId, { quantity: enableQuantity })
     storageKey = `planner:pending:${userId}`
     if (version === generation) await reload()
   }, { immediate: true, flush: 'sync' })
@@ -361,5 +516,8 @@ export function usePlanner({ auth, client, storage = globalThis.localStorage }) 
     postponedDrafts, postponeDraft, resumeDraft, discardDraft,
     draftNeedsRecovery, reload, create, recoverDraft, repair, rename, assign, archive, restore, remove,
     complete, undo, cancelCompletion,
+    logicalDay, quantityAvailable, quantityHistoryMode, quantityAttempts, quantityAcknowledged,
+    retryQuantityAttempt, discardQuantityAttempt,
+    readQuantityHistory, configureMetric, correctQuantityGoal, saveQuantityExecution, deleteQuantityExecution,
   }
 }

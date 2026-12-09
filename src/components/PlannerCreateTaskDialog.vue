@@ -3,7 +3,9 @@ import { computed, nextTick, ref, watch } from 'vue'
 import AuthAlert from './auth/AuthAlert.vue'
 import AppSpinner from './ui/AppSpinner.vue'
 import PlannerCalendarButton from './PlannerCalendarButton.vue'
+import PlannerQuantityFields from './PlannerQuantityFields.vue'
 import { formatCalendarDay } from '../lib/planner.js'
+import { displayQuantity, quantityConfig, quantityGoalFields } from '../lib/planner-quantity.js'
 
 const title = defineModel('title', { type: String, required: true })
 const props = defineProps({
@@ -13,6 +15,7 @@ const props = defineProps({
   pending: { type: Object, default: null },
   postponedDrafts: { type: Array, default: () => [] },
   draftNeedsRecovery: Boolean,
+  quantityAvailable: Boolean,
   error: { type: String, default: '' },
   createTask: { type: Function, required: true },
   recoverDraft: { type: Function, required: true },
@@ -37,11 +40,14 @@ const executionType = ref('binary')
 const minimum = ref('')
 const maximum = ref('')
 const attempted = ref(false)
+const quantityFields = ref({ unit: '', step: '1', mode: 'none', minimum: '', maximum: '' })
+const quantityError = ref('')
 const shownDay = computed({
   get: () => props.pending ? (props.pending.day ?? '') : day.value,
   set: value => { day.value = value },
 })
-const previewOnly = computed(() => days.value.length > 0 || executionType.value !== 'binary')
+const previewOnly = computed(() => days.value.length > 0 || executionType.value === 'duration'
+  || (executionType.value === 'quantity' && !props.quantityAvailable))
 const blocked = computed(() => props.busy || props.disabled || !props.ready || previewOnly.value)
 
 watch(executionType, () => {
@@ -54,6 +60,8 @@ function resetAdvanced() {
   executionType.value = 'binary'
   minimum.value = ''
   maximum.value = ''
+  quantityFields.value = { unit: '', step: '1', mode: 'none', minimum: '', maximum: '' }
+  quantityError.value = ''
 }
 
 async function returnToOnce() {
@@ -68,7 +76,14 @@ async function open(initialDraft = null) {
   day.value = initialDraft?.day ?? ''
   attempted.value = false
   resetAdvanced()
-  advanced.value.open = false
+  const savedQuantity = props.pending?.quantity ?? initialDraft?.quantity
+  if (savedQuantity) {
+    executionType.value = 'quantity'
+    quantityFields.value = {
+      ...quantityGoalFields(savedQuantity), unit: savedQuantity.unit_label, step: displayQuantity(savedQuantity.step),
+    }
+  }
+  advanced.value.open = Boolean(savedQuantity)
   await nextTick()
   if (!props.ready || props.busy || props.disabled || !dialog.value || dialog.value.open) return
   dialog.value.showModal()
@@ -88,7 +103,13 @@ function managePending(action) {
 async function submit() {
   if (blocked.value) return
   attempted.value = true
-  const saved = props.draftNeedsRecovery ? await props.recoverDraft() : await props.createTask(shownDay.value)
+  quantityError.value = ''
+  let quantity
+  if (executionType.value === 'quantity' && !props.pending) {
+    try { quantity = quantityConfig(quantityFields.value) } catch (cause) { quantityError.value = cause.message; return }
+  }
+  const saved = props.draftNeedsRecovery ? await props.recoverDraft()
+    : quantity ? await props.createTask(shownDay.value, quantity) : await props.createTask(shownDay.value)
   if (saved) {
     await nextTick()
     dialog.value?.close()
@@ -145,6 +166,7 @@ defineExpose({ open })
       </div>
       <form class="mt-3 space-y-4" @submit.prevent="submit">
         <AuthAlert v-if="error && (attempted || pending)" :message="error" />
+        <AuthAlert :message="quantityError" />
         <p v-if="draftNeedsRecovery" class="text-sm text-amber-800">
           Буде створено нове завдання. Старий запис та його історію не буде відновлено.
         </p>
@@ -200,7 +222,9 @@ defineExpose({ open })
                 </label>
               </div>
             </fieldset>
-            <fieldset v-if="executionType !== 'binary'" class="grid grid-cols-2 gap-3 sm:gap-4" :disabled="busy || Boolean(pending)">
+            <PlannerQuantityFields v-if="executionType === 'quantity' && quantityAvailable"
+              v-model="quantityFields" :disabled="busy || Boolean(pending)" />
+            <fieldset v-else-if="executionType !== 'binary'" class="grid grid-cols-2 gap-3 sm:gap-4" :disabled="busy || Boolean(pending)">
               <div class="min-w-0">
                 <label for="task-minimum" class="mb-1 block text-sm font-medium text-slate-600">Мінімум</label>
                 <div class="relative">
@@ -235,10 +259,12 @@ defineExpose({ open })
 
         <div v-if="previewOnly">
           <p role="status" class="text-sm text-amber-800">
-            Дні виконання та типи «Кількість» і «Час» поки не зберігаються. Створити можна лише разове завдання «Так / Ні».
+            {{ quantityAvailable
+              ? 'Повторювані завдання та тип «Час» поки не зберігаються. Створіть разове завдання.'
+              : 'Дні виконання та типи «Кількість» і «Час» поки не зберігаються. Створити можна лише разове завдання «Так / Ні».' }}
           </p>
           <button
-            type="button" class="min-h-11 text-sm text-blue-700 underline" :disabled="busy"
+            type="button" class="min-h-11 text-sm text-blue-700 underline" :disabled="busy || Boolean(pending)"
             @click="returnToOnce"
           >Повернутися до разового «Так / Ні»</button>
         </div>

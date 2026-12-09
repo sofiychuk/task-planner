@@ -118,6 +118,7 @@ export function plannerDatabase() {
 
   const client = {
     async rpc(name, args) {
+      if (name === 'planner_load_v2') return { data: null, error: { code: 'PGRST202' } }
       assert.ok(['planner_load', 'planner_mutate'].includes(name))
       const action = args.p_action ?? 'load'
       calls.push({ action, args: structuredClone(args) })

@@ -2,15 +2,17 @@
 import { ref } from 'vue'
 import { formatCalendarDay, isCalendarDay } from '../lib/planner.js'
 import PlannerTaskDate from './PlannerTaskDate.vue'
+import PlannerQuantityPanel from './PlannerQuantityPanel.vue'
 
 const props = defineProps({
   item: { type: Object, required: true },
   disabled: Boolean,
   duplicationBlocked: Boolean,
+  quantity: { type: Object, default: null },
   rename: { type: Function, required: true },
   assign: { type: Function, required: true },
 })
-const emit = defineEmits(['toggle', 'repair', 'archive', 'restore', 'duplicate', 'delete'])
+const emit = defineEmits(['toggle', 'repair', 'archive', 'restore', 'duplicate', 'delete', 'configure', 'correct-goal'])
 const editing = ref(null)
 const title = ref('')
 
@@ -37,20 +39,22 @@ function toggle(event) {
       <time v-if="item.occurrence?.planned_day" :datetime="item.occurrence.planned_day">
         {{ formatCalendarDay(item.occurrence.planned_day, true) }}
       </time>
+      <PlannerQuantityPanel v-if="item.metric === 'count' && quantity" :item="item" :controls="quantity" read-only />
       <div class="flex flex-wrap gap-x-4 gap-y-2">
         <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="disabled" @click="emit('restore', item)">Відновити</button>
         <button type="button" class="text-red-700 underline disabled:opacity-50" :disabled="disabled" @click="emit('delete', item)">Видалити назавжди</button>
       </div>
     </div>
     <template v-else>
-      <label v-if="item.occurrence || item.execution" class="flex items-center gap-3">
+      <label v-if="item.metric !== 'count' && (item.occurrence || item.execution)" class="flex items-center gap-3">
         <input type="checkbox" class="h-5 w-5" :checked="Boolean(item.execution)"
           :disabled="disabled || (!item.execution && item.snapshot_compatible === false)" @change="toggle" />
         <span :class="{ 'line-through text-slate-500': item.execution }">{{ item.title }}</span>
       </label>
       <p v-else class="font-medium">{{ item.title }}</p>
+      <PlannerQuantityPanel v-if="item.metric === 'count' && quantity" :item="item" :controls="quantity" :disabled="disabled" />
 
-      <p v-if="item.snapshot_compatible === false" class="text-sm text-amber-800">
+      <p v-if="item.metric !== 'count' && item.snapshot_compatible === false" class="text-sm text-amber-800">
         Збережені параметри планування несумісні. Зміну дати й нове виконання заблоковано.
       </p>
       <p v-if="item.occurrence?.planned_day && !isCalendarDay(item.occurrence.planned_day)" class="text-sm text-amber-800">
@@ -60,11 +64,12 @@ function toggle(event) {
         Виконано · фактичний день
         <time :datetime="item.execution.logical_day">{{ formatCalendarDay(item.execution.logical_day, true) }}</time>
       </p>
-      <button v-if="!item.occurrence" type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="disabled" @click="emit('repair', item)">
+      <button v-if="!item.occurrence && item.snapshot_compatible !== false" type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="disabled" @click="emit('repair', item)">
         Відновити створення без дубліката
       </button>
       <PlannerTaskDate
-        v-else-if="!item.execution" :key="item.planner_version" :occurrence-id="item.occurrence.id" :planned-day="item.occurrence.planned_day"
+        v-else-if="item.occurrence && !item.execution && !item.has_executions && (item.metric !== 'count' || item.execution_count === '0')"
+        :key="item.planner_version" :occurrence-id="item.occurrence.id" :planned-day="item.occurrence.planned_day"
         :disabled="disabled || item.snapshot_compatible === false" :save-date="day => assign(item, day)"
       />
 
@@ -78,7 +83,16 @@ function toggle(event) {
       </form>
       <div class="flex flex-wrap gap-x-4 gap-y-2">
         <button v-if="!editing" type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="disabled" @click="startRename">Редагувати назву</button>
-        <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="disabled || duplicationBlocked" @click="emit('duplicate', item)">Дублювати</button>
+        <button v-if="quantity && (item.metric !== 'count' ? !item.has_executions && !item.has_dependencies && item.snapshot_compatible !== false
+          : item.snapshot_compatible || (item.execution_count === '0' && !item.quantity_unit_id && (!item.occurrence || item.occurrence.metric === 'count')))"
+          type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="disabled" @click="emit('configure', item)">
+          Налаштувати вимірювання
+        </button>
+        <button v-if="quantity && item.metric === 'count' && item.occurrence && item.snapshot_compatible"
+          type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="disabled" @click="emit('correct-goal', item)">
+          Виправити ціль плану
+        </button>
+        <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="disabled || duplicationBlocked || (item.metric === 'count' && !item.quantity_unit_id)" @click="emit('duplicate', item)">Дублювати</button>
         <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="disabled" @click="emit('archive', item)">Архівувати</button>
         <button type="button" class="text-red-700 underline disabled:opacity-50" :disabled="disabled" @click="emit('delete', item)">Видалити назавжди</button>
       </div>

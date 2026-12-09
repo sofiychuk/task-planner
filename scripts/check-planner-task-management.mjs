@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { setTimeout } from 'node:timers/promises'
 import { recoveryDraftId } from '../src/lib/planner.js'
+import { checkQuantity } from './check-planner-quantity.mjs'
 
 // Intentionally does not read .env.local or connect to Supabase. The supplied
 // PostgreSQL cluster must be disposable and the caller able to create a DB.
@@ -48,8 +49,9 @@ const load = (client, owner) => scalar(client, 'select public.planner_load($1) a
 const mutate = (client, owner, action, id, { version = null, title = null, day = null, execution = null } = {}) =>
   scalar(client, 'select public.planner_mutate($1, $2, $3, $4, $5, $6, $7) as value',
     [owner, action, id, version, title, day, execution])
+const migrationSql = name => readFile(new URL(`../supabase/migrations/${name}.sql`, import.meta.url), 'utf8')
 async function migration(client, name) {
-  const sql = await readFile(new URL(`../supabase/migrations/${name}.sql`, import.meta.url), 'utf8')
+  const sql = await migrationSql(name)
   await client.query(`begin;\n${sql}\ncommit;`)
 }
 
@@ -82,6 +84,23 @@ try {
   const a = randomUUID()
   const b = randomUUID()
   await admin.query('insert into auth.users values ($1), ($2)', [a, b])
+  if (process.argv.includes('--quantity')) {
+    // Exercise an empty install as well as the fixture-backed upgrade below.
+    await admin.query('begin')
+    try {
+      for (const name of [
+        '20261201000000_create_planner_schema', '20261206000000_manage_planner_tasks',
+        '20261208000000_planner_quantity_schema', '20261208010000_planner_quantity_rpc',
+      ]) await admin.query(await migrationSql(name))
+      await admin.query("select set_config('request.jwt.claim.sub', $1, true)", [a])
+      const fresh = await scalar(admin, 'select public.planner_load_v2($1) as value', [a])
+      assert.deepEqual(fresh.items, [])
+      assert.equal(fresh.settings.quantity_history_mode, 'simple')
+    } finally {
+      await admin.query('rollback')
+    }
+    console.log('PASS: clean install with both Planner API versions')
+  }
   await migration(admin, '20261201000000_create_planner_schema')
   const legacy = randomUUID()
   const legacyOccurrence = randomUUID()
@@ -108,6 +127,28 @@ try {
   const tab = await connect('authenticated', a)
   const foreign = await connect('authenticated', b)
   const anon = await connect('anon')
+  if (process.argv.includes('--quantity')) {
+    const legacyCount = randomUUID()
+    const legacyDuration = randomUUID()
+    const countExecution = randomUUID()
+    await admin.query(`insert into public.tasks (id,user_id,title,metric,target_max)
+      values ($1,$3,'Legacy count','count',9223372036854775807),
+             ($2,$3,'Legacy duration','duration',9223372036854775807)`, [legacyCount, legacyDuration, a])
+    await admin.query('insert into public.task_occurrences (id,user_id,task_id) values ($1,$3,$1), ($2,$3,$2)',
+      [legacyCount, legacyDuration, a])
+    await admin.query(`insert into public.task_executions (id,user_id,task_id,metric,result_amount,logical_day)
+      values ($1,$2,$3,'count',9223372036854775807,'2025-02-03')`, [countExecution, a, legacyCount])
+    const before = await load(owner, a)
+    await migration(admin, '20261208000000_planner_quantity_schema')
+    assert.deepEqual((await load(owner, a)).items, before.items, 'v1 load shape and Boolean data after schema-only deploy')
+    await migration(admin, '20261208010000_planner_quantity_rpc')
+    assert.deepEqual((await load(owner, a)).items, before.items, 'v1 load shape after v2 deploy')
+    assert.equal(await scalar(admin, 'select result_amount::text as value from public.task_executions where id=$1', [countExecution]),
+      '9223372036854775807')
+    assert.equal(await scalar(admin, 'select target_max::text as value from public.tasks where id=$1', [legacyDuration]),
+      '9223372036854775807')
+    await checkQuantity({ admin, owner, tab, foreign, anon, a, b, scalar, mutate, load, waitForLock, legacyCount, connect })
+  }
   const write = (action, id, payload) => mutate(owner, a, action, id, payload)
   const find = async id => (await load(owner, a)).items.find(item => item.id === id)
   assert.equal((await find(legacy)).occurrence.id, legacyOccurrence)
