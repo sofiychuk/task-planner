@@ -3,8 +3,9 @@ import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { setTimeout } from 'node:timers/promises'
-import { recoveryDraftId } from '../src/lib/planner.js'
 import { checkQuantity } from './check-planner-quantity.mjs'
+import { checkLifecycle, lifecycleMigration } from './check-planner-lifecycle.mjs'
+import { checkStaleCommands, staleCommandsMigration } from './check-planner-stale-commands.mjs'
 
 // Intentionally does not read .env.local or connect to Supabase. The supplied
 // PostgreSQL cluster must be disposable and the caller able to create a DB.
@@ -65,6 +66,8 @@ async function waitForLock(observer, blocked, blocker) {
 }
 
 try {
+  if (process.argv.includes('--stale-commands')) assert.ok(process.argv.includes('--lifecycle'),
+    'Use --stale-commands together with --lifecycle')
   await cluster.connect()
   await cluster.query(`create database ${dbName}`)
   created = true
@@ -92,10 +95,13 @@ try {
         '20261201000000_create_planner_schema', '20261206000000_manage_planner_tasks',
         '20261208000000_planner_quantity_schema', '20261208010000_planner_quantity_rpc',
       ]) await admin.query(await migrationSql(name))
+      if (process.argv.includes('--lifecycle')) await admin.query(await migrationSql(lifecycleMigration))
+      if (process.argv.includes('--stale-commands')) await admin.query(await migrationSql(staleCommandsMigration))
       await admin.query("select set_config('request.jwt.claim.sub', $1, true)", [a])
       const fresh = await scalar(admin, 'select public.planner_load_v2($1) as value', [a])
       assert.deepEqual(fresh.items, [])
       assert.equal(fresh.settings.quantity_history_mode, 'simple')
+      if (process.argv.includes('--lifecycle')) assert.equal(fresh.settings.planner_calendar_version, '0')
     } finally {
       await admin.query('rollback')
     }
@@ -265,17 +271,18 @@ try {
   assert.equal((await find(dateEdges)).execution.logical_day, '0001-01-01')
   console.log('PASS: mixed snapshots blocked without rewriting, shared date limits, DST folds and gaps')
 
-  // Two tabs independently derive the same new ID for one deleted legacy draft.
-  const id = await recoveryDraftId(a, legacyDeleted)
-  const tabId = await recoveryDraftId(a, legacyDeleted)
-  assert.equal(tabId, id)
+  // IndexedDB admits one explicit replacement UUID; a second tab may only
+  // replay that immutable choice. Here we test the server half of that race.
+  const id = randomUUID()
   assert.notEqual(id, legacyDeleted)
-  assert.notEqual(id, await recoveryDraftId(b, legacyDeleted))
   const [firstCreate, secondCreate] = await Promise.all([
     write('create', id, { title: '  One task  ' }),
-    mutate(tab, a, 'create', tabId, { title: '  One task  ' }),
+    mutate(tab, a, 'create', id, { title: '  One task  ' }),
   ])
   assert.deepEqual([firstCreate, secondCreate].sort(), ['applied', 'unchanged'])
+  assert.equal(await write('create', id, { title: 'A different intent', day: '2026-12-01' }), 'unchanged')
+  assert.equal((await find(id)).title, 'One task')
+  assert.equal((await find(id)).occurrence.planned_day, null)
   assert.equal(await find(legacyDeleted), undefined)
   const dates = (await admin.query(`
     select d::text as today, (d - 2)::text as past, (d - 5)::text as other, (d + 1)::text as future
@@ -396,6 +403,14 @@ try {
   }
   assert.equal(await scalar(admin, 'select count(*)::int as value from public.notes where execution_id=$1', [recurringExecution]), 0)
   console.log('PASS: atomic rollback/retry, undated execution and full recurring FK cascade')
+  if (process.argv.includes('--lifecycle')) {
+    assert.ok(process.argv.includes('--quantity'), 'Use --lifecycle together with --quantity')
+    await checkLifecycle({ admin, connect, scalar, waitForLock, migrate: () => migration(admin, lifecycleMigration) })
+  }
+  if (process.argv.includes('--stale-commands')) {
+    await checkStaleCommands({ admin, connect, scalar, waitForLock,
+      migrate: () => migration(admin, staleCommandsMigration) })
+  }
 } finally {
   await Promise.allSettled(clients.map(client => client.end()))
   try {

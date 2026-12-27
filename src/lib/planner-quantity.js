@@ -103,6 +103,12 @@ export function quantityStatus({ target_min: min, target_max: max }, count, tota
   return { tone: 'green', label: 'У межах цілі' }
 }
 
+export function confirmQuantityCompletion(item) {
+  if (item.execution_count === '0' || item.result_total == null) return true
+  const min = effectiveQuantityGoal(item.occurrence).target_min
+  return min != null && ticks(item.result_total) < ticks(min)
+}
+
 const boundsOf = goal => ({ target_min: goal?.target_min ?? null, target_max: goal?.target_max ?? null })
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const configOf = item => ({

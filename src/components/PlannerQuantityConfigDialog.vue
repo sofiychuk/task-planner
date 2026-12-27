@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import AuthAlert from './auth/AuthAlert.vue'
+import PlannerJournalNotice from './PlannerJournalNotice.vue'
 import PlannerQuantityFields from './PlannerQuantityFields.vue'
 import PlannerQuantityReviewChoices from './PlannerQuantityReviewChoices.vue'
 import { displayQuantity, effectiveQuantityGoal, quantityBounds, quantityConfig, quantityGoalFields, quantityMerge, quantityResolvedAction } from '../lib/planner-quantity.js'
@@ -9,6 +10,7 @@ const props = defineProps({
   item: { type: Object, required: true },
   goalOnly: Boolean,
   disabled: Boolean,
+  journalAccess: Object,
   busy: Boolean,
   pending: Boolean,
   error: { type: String, default: '' },
@@ -28,7 +30,8 @@ const localError = ref('')
 const comparison = ref(null)
 const choices = ref({})
 const versionChanged = computed(() => (comparison.value?.target ?? base.value).planner_version !== props.item.planner_version)
-const rows = computed(() => props.item.metric === 'count' ? props.item.execution_count !== '0' : props.item.has_executions)
+const rows = computed(() => props.item.metric === 'count'
+  ? (props.item.history_count ?? props.item.execution_count) !== '0' : props.item.has_executions)
 const metricLocked = computed(() => rows.value || props.item.has_dependencies)
 const unitControls = computed(() => !props.goalOnly && base.value.metric === 'count' && metric.value === 'count')
 const needsUnitChoice = computed(() => unitControls.value && !unitChange.value && fields.value.unit.trim() !== base.value.quantity_unit_label)
@@ -82,7 +85,7 @@ function review() {
 }
 
 async function submit() {
-  if (blocked.value || versionChanged.value || incomplete.value) return
+  if (blocked.value || props.journalAccess?.blocked || versionChanged.value || incomplete.value) return
   localError.value = ''
   let payload
   try {
@@ -97,7 +100,7 @@ async function submit() {
 }
 
 async function resetGoal() {
-  if (frozen.value || versionChanged.value || !props.item.occurrence?.goal_override) return
+  if (frozen.value || props.journalAccess?.blocked || versionChanged.value || !props.item.occurrence?.goal_override) return
   if (!globalThis.confirm('Повернути початкову ціль цього плану? Записи виконань не зміняться.')) return
   localError.value = ''
   if (await props.save(base.value, { reset: true }, 'correct_goal', markAdmitted)) emit('close')
@@ -111,6 +114,7 @@ async function resetGoal() {
     <h2 id="quantity-config-heading" class="text-xl font-semibold">{{ goalOnly ? 'Виправити ціль цього плану' : 'Налаштувати вимірювання' }}</h2>
     <p class="mt-1">{{ item.title }}</p>
     <AuthAlert :message="localError || error" />
+    <PlannerJournalNotice :access="journalAccess" />
     <p v-if="pending" class="mt-2 text-sm">Спершу повторіть непідтверджену дію в списку Planner. Діалог можна закрити.</p>
     <p v-else-if="admitted" class="mt-2 text-sm">Дію вже зареєстровано. Звірте її результат у списку Planner.</p>
     <p v-if="goalOnly" class="mt-2 text-sm text-slate-600">
@@ -159,9 +163,9 @@ async function resetGoal() {
       </template>
       <div class="flex flex-wrap gap-3">
         <button type="button" :disabled="busy" class="rounded border px-4 py-2" @click="emit('close')">Скасувати</button>
-        <button v-if="goalOnly && item.occurrence?.goal_override" type="button" :disabled="frozen || versionChanged"
+        <button v-if="goalOnly && item.occurrence?.goal_override" type="button" :disabled="frozen || journalAccess?.blocked || versionChanged"
           class="text-blue-700 underline disabled:opacity-50" @click="resetGoal">Повернути початкову ціль</button>
-        <button type="submit" :disabled="blocked || versionChanged || needsUnitChoice || incomplete"
+        <button type="submit" :disabled="blocked || journalAccess?.blocked || versionChanged || needsUnitChoice || incomplete"
           class="rounded bg-blue-700 px-4 py-2 text-white disabled:opacity-50">Зберегти</button>
       </div>
     </form>

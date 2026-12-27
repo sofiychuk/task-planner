@@ -12,7 +12,7 @@ const calendarDay = /^\d{4}-\d{2}-\d{2}$/
 const authOptions = { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
 
 class CheckError extends Error {}
-function check(condition, message) {
+export function check(condition, message) {
   if (!condition) throw new CheckError(message)
 }
 
@@ -62,13 +62,13 @@ function diagnostic(result) {
   return status + (typeof code === 'string' && /^(?:[0-9A-Z]{5}|PGRST\d{3})$/.test(code) ? ` код ${code}` : '')
 }
 
-function ok(result, label) {
+export function ok(result, label) {
   check(!result.error && result.status >= 200 && result.status < 300,
     `${label}: очікувався успішний запит.${diagnostic(result)}`)
   return result.data
 }
 
-function denied(result, label, statuses) {
+export function denied(result, label, statuses) {
   check(result.error?.code === '42501' && statuses.includes(result.status),
     `${label}: не підтверджено відмову 42501; можливий несанкціонований доступ.${diagnostic(result)}`)
 }
@@ -471,7 +471,7 @@ class SessionExpired extends Error {
   }
 }
 
-async function main() {
+export async function runCloudCli(createRunner, notice) {
   const config = readConfig(process.argv.slice(2), process.env)
   check(process.stdin.isTTY && process.stdout.isTTY, 'Потрібен інтерактивний термінал без перенаправлення.')
   const interrupt = new AbortController()
@@ -480,6 +480,7 @@ async function main() {
   process.on('SIGTERM', stop)
   try {
     console.log(`TARGET: ${config.url} (лише dev, лише виділені тестові акаунти)`)
+    if (notice) console.log(notice)
     const answer = await prompt(`Для підтвердження введіть project ref ${config.ref}: `, false, interrupt.signal)
     check(answer === config.ref && !interrupt.signal.aborted, 'Проєкт не підтверджено. Запитів не виконано.')
     const fetch = projectFetch(config.url)
@@ -488,7 +489,7 @@ async function main() {
     check(accounts[0].owner !== accounts[1].owner, 'Auth повернув одного власника для двох акаунтів.')
     console.log('PASS: дві незалежні сесії Supabase Auth')
     const anon = createClient(config.url, config.key, { accessToken: async () => null, global: { fetch } })
-    const runner = createRun(accounts, anon, {
+    const runner = createRunner(accounts, anon, {
       signal: interrupt.signal,
       report: line => console.log(line),
       renew: async account => {
@@ -515,12 +516,12 @@ async function main() {
   }
 }
 
-function printFailure(error) {
+export function printFailure(error) {
   console.error(`FAIL: ${error instanceof CheckError ? error.message : 'Неочікувана помилка перевірки.'}`)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(error => {
+  runCloudCli(createRun).catch(error => {
     printFailure(error)
     console.error('RESULT: FAIL')
     process.exitCode = 1

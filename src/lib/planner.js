@@ -39,29 +39,27 @@ export function duplicateTaskDraft(item) {
   return draft
 }
 
-export async function recoveryDraftId(account, draftId) {
-  // A versioned namespace gives both tabs the same UUID without a storage lock.
-  const name = JSON.stringify(['planner-draft-recovery-v1', account.toLowerCase(), draftId.toLowerCase()])
-  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(name)), 0, 16)
-  bytes[6] = (bytes[6] & 0x0f) | 0x80 // application-defined UUID v8
-  bytes[8] = (bytes[8] & 0x3f) | 0x80 // RFC variant
-  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
-}
-
 async function checked(query) {
   const { data, error } = await query
   if (error) throw error
   return data
 }
 
-// Quantity payloads are immutable in the journal. Pin the persisted Boolean
-// intent as well, since its draft slot is reread from localStorage.
-export const booleanDraftFingerprint = draft => !draft || draft.protocol === 2
-  ? null : JSON.stringify([draft.protocol, draft.title, draft.day ?? null])
+export const planLocked = item => Boolean(item?.lifecycle?.week_closed
+  || item?.lifecycle?.state === 'completed_manual')
 
-export const createDraftFingerprint = draft => draft?.protocol === 2
-  ? JSON.stringify([draft.title, draft.day ?? null, draft.quantity]) : booleanDraftFingerprint(draft)
+export function plannerWriteMessage(result) {
+  return {
+    week_closed: 'Плановий або фактичний тиждень уже закрито. Зміну не застосовано.',
+    manual_completed: 'Спочатку повторно відкрийте завдання.',
+    not_historical: 'Цей запис ще не потребує історичної корекції.',
+  }[result]
+}
+
+// Pin the form to the journaled draft; state and revisions are checked separately.
+export const createDraftFingerprint = draft => !draft ? null : draft.protocol === 2
+  ? JSON.stringify([draft.title, draft.day ?? null, draft.quantity])
+  : JSON.stringify([draft.protocol, draft.title, draft.day ?? null])
 
 // Definitive for this HTTP request only; it did not check any earlier receipt.
 export const quantityHttpRejection = Symbol('quantityHttpRejection')
@@ -74,8 +72,9 @@ export function createPlannerRepository(client, userId, { quantity = false } = {
     // Installed PostgREST retries only GET/HEAD/OPTIONS, not mutation POSTs.
     // Also explicitly disable retries: a later HTTP rejection may not settle
     // an earlier hidden attempt. Unknown clients cannot prove single dispatch.
-    const singleAttempt = classifyRejection && typeof request.retry === 'function'
-    const { data, error } = await (singleAttempt ? request.retry(false) : request)
+    const forceSingle = classifyRejection && typeof request.retry === 'function'
+    const singleAttempt = classifyRejection && (forceSingle || client.singleAttempt)
+    const { data, error } = await (forceSingle ? request.retry(false) : request)
     if (error?.code === 'PGRST202') quantityAvailable = false
     // PostgREST rejected the JSON body, or PostgreSQL rejected its Unicode
     // escape. Do not classify arbitrary HTTP statuses or thrown SDK errors.
@@ -126,7 +125,8 @@ export function createPlannerRepository(client, userId, { quantity = false } = {
   return {
     async load({ probe = false } = {}) {
       if (quantity) {
-        if (probe) quantityAvailable = false
+        // A transient auth or transport failure is not loss of capability.
+        // Keep the last known mode so an open Quantity form stays mounted.
         const { data, error } = await client.rpc('planner_load_v2', { p_account: userId })
         if (!error) {
           if (!data) {
@@ -145,20 +145,7 @@ export function createPlannerRepository(client, userId, { quantity = false } = {
       return checked(client.rpc('planner_load', { p_account: userId }))
     },
     quantityAvailable: () => quantityAvailable,
-    async quantityTaskAbsent(taskId) {
-      const { data: sessionData, error: sessionError } = await client.auth.getSession()
-      const token = sessionData?.session?.access_token
-      if (sessionError || !token || sessionData.session.user?.id !== userId) return false
-      // An empty RLS result under another JWT is not proof. Verify and pin the
-      // same token on the table read, without the Planner list's business filters.
-      const { data: verified, error: authError } = await client.auth.getUser(token)
-      if (authError || verified?.user?.id !== userId) return false
-      const { data, error, status } = await client.from('tasks').select('id')
-        .eq('user_id', userId).eq('id', taskId).retry(false).setHeader('Authorization', `Bearer ${token}`)
-      if (error || status !== 200 || !Array.isArray(data) || data.length !== 0) return false
-      const latest = await client.auth.getSession()
-      return !latest.error && latest.data?.session?.user?.id === userId
-    },
+    quantityTaskAbsent: taskId => client.quantityTaskAbsent(taskId),
     quantityCommand: ({ action, taskId, id, version, payload }) => quantityCall('planner_mutate_v2', {
       // Older v2 implementations reject the distinct action instead of
       // silently ignoring the separate occurrence goal in the JSON.
@@ -170,13 +157,19 @@ export function createPlannerRepository(client, userId, { quantity = false } = {
       p_account: userId, p_task_id: item.id, p_version: item.planner_version,
       p_offset: offset, p_execution_id: executionId,
     }),
+    executionHistory: (item, offset = 0, executionId = null) => checked(client.rpc('planner_execution_history', {
+      p_account: userId, p_task_id: item.id, p_version: item.planner_version,
+      p_offset: offset, p_execution_id: executionId,
+    })),
     quantityMode: (mode, version) => quantityCall('planner_set_quantity_history_mode', {
       p_account: userId, p_mode: mode, p_version: version,
     }),
     async create(draft) {
       return mutate('create', draft, { ...titleFields(draft.title), ...dateFields(draft.day) })
     },
-    resumeCreate: (draft, item) => mutate('resume_create', item ?? draft, dateFields(draft.day)),
+    booleanCreateCommand: ({ action, taskId, version, payload }) => action === 'resume_create'
+      ? mutate(action, { id: taskId, planner_version: version }, { p_day: payload.day })
+      : mutate('create', { id: taskId }, { p_title: payload.title, p_day: payload.day }),
     repair: (item, day) => mutate('repair', item, dateFields(day)),
     rename: (item, title) => mutate('rename', item, titleFields(title)),
     assign: (item, day) => mutate('assign', item, dateFields(day)),

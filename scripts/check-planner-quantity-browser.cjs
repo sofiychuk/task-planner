@@ -1,16 +1,18 @@
-// Optional production-browser smoke. Requires an existing Chromium executable
-// and playwright-core; the Supabase transport is synthetic and network is blocked.
+// Production-browser smoke with playwright-core. The Supabase transport is
+// synthetic and network is blocked.
 const assert = require('node:assert/strict')
 const { readFile } = require('node:fs/promises')
 const { createServer } = require('node:http')
 const { resolve, basename } = require('node:path')
 
 async function run() {
-  const { PLANNER_BROWSER_MODULE, PLANNER_CHROME, PLANNER_BUILD_DIR, PLANNER_BROWSER_QUANTITY } = process.env
-  if (!PLANNER_BROWSER_MODULE || !PLANNER_CHROME || !PLANNER_BUILD_DIR || !['true', 'false'].includes(PLANNER_BROWSER_QUANTITY)) {
-    throw new Error('Set PLANNER_BROWSER_MODULE, PLANNER_CHROME, PLANNER_BUILD_DIR and PLANNER_BROWSER_QUANTITY (true/false).')
+  const { PLANNER_BROWSER_MODULE, PLANNER_CHROME, PLANNER_BUILD_DIR, PLANNER_BROWSER_QUANTITY,
+    PLANNER_ENGINE = 'chromium' } = process.env
+  if (!PLANNER_BROWSER_MODULE || (PLANNER_ENGINE === 'chromium' && !PLANNER_CHROME)
+    || !PLANNER_BUILD_DIR || !['true', 'false'].includes(PLANNER_BROWSER_QUANTITY)) {
+    throw new Error('Set PLANNER_BROWSER_MODULE, PLANNER_BUILD_DIR, PLANNER_BROWSER_QUANTITY, and PLANNER_CHROME for Chromium.')
   }
-  const { chromium } = require(resolve(PLANNER_BROWSER_MODULE))
+  const engine = require(resolve(PLANNER_BROWSER_MODULE))[PLANNER_ENGINE]
   const types = { js: 'text/javascript', css: 'text/css', html: 'text/html' }
   const server = createServer(async (req, res) => {
     const pathname = new URL(req.url, 'http://localhost').pathname
@@ -24,7 +26,8 @@ async function run() {
   await new Promise((ready, reject) => server.once('error', reject).listen(0, '127.0.0.1', ready))
   let browser
   try {
-    browser = await chromium.launch({ executablePath: PLANNER_CHROME, headless: true, args: ['--disable-background-networking'] })
+    browser = await engine.launch(PLANNER_ENGINE === 'chromium'
+      ? { executablePath: PLANNER_CHROME, args: ['--disable-background-networking'] } : {})
     const app = `http://127.0.0.1:${server.address().port}`
     const context = await browser.newContext({ serviceWorkers: 'block' })
     context.setDefaultTimeout(12000)
@@ -64,6 +67,8 @@ async function run() {
       const name = url.pathname.split('/').at(-1)
       calls.push({ name, body })
       if (name === 'user') return json({ id: account })
+      const jwt = (await request.headerValue('authorization')).split('.')[1]
+      assert.equal(JSON.parse(Buffer.from(jwt, 'base64url').toString()).sub, body.p_account, `${name}: account and JWT`)
       assert.equal(body.p_account, account)
       if (name === 'planner_load') return json({ logical_day: day, items: [legacy], settings: {} })
       if (name === 'planner_mutate') {
@@ -376,8 +381,21 @@ async function run() {
       await card.getByRole('button', { name: 'Додати виконання' }).waitFor()
 
       await page.goto(`${app}/settings`)
-      await page.getByLabel('Історія кількісних виконань').selectOption('simple')
-      await page.getByRole('button', { name: 'Зберегти', exact: true }).click()
+      const historyMode = page.getByLabel('Історія кількісних виконань')
+      const saveMode = page.getByRole('button', { name: 'Зберегти', exact: true })
+      await historyMode.selectOption('simple')
+      const beforeSettings = calls.length
+      await page.evaluate(seedSession, { account: '10000000-0000-4000-8000-000000000002' })
+      await saveMode.click()
+      await page.getByRole('alert').getByText(/сесія ще не узгоджені/).waitFor()
+      assert.equal(calls.length, beforeSettings)
+      assert.equal(await historyMode.inputValue(), 'simple')
+      await page.evaluate(seedSession, { account })
+      await page.getByRole('button', { name: 'Оновити налаштування', exact: true }).click()
+      await page.waitForFunction(() => document.querySelector('select')?.disabled === false)
+      assert.equal(await historyMode.inputValue(), 'simple')
+      assert.equal(calls.slice(beforeSettings).filter(call => call.name === 'planner_set_quantity_history_mode' && call.body.p_mode).length, 0)
+      await saveMode.click()
       await page.getByText('Налаштування збережено.').waitFor()
       missingHistory = true
       await page.reload()
@@ -387,7 +405,7 @@ async function run() {
       assert.equal(await page.getByText('Після виправлення', { exact: true }).count(), 0)
     }
     assert.deepEqual(errors, [])
-    console.log(`PASS: Chromium production templates, Quantity ${PLANNER_BROWSER_QUANTITY}`)
+    console.log(`PASS: ${PLANNER_ENGINE} production templates, Quantity ${PLANNER_BROWSER_QUANTITY}`)
   } finally {
     if (browser) await browser.close()
     await new Promise(done => server.close(done))

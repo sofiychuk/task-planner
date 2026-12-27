@@ -1,7 +1,8 @@
 <script setup>
 import { onScopeDispose, ref, watch } from 'vue'
 import AuthAlert from '../components/auth/AuthAlert.vue'
-import { getSupabase } from '../lib/supabase.js'
+import { plannerTransport } from '../lib/supabase.js'
+import { isPlannerNotSent } from '../lib/planner-transport.js'
 import { plannerQuantityEnabled } from '../lib/planner-features.js'
 import { createPlannerRepository } from '../lib/planner.js'
 import { useAuthStore } from '../stores/auth.js'
@@ -29,7 +30,8 @@ watch(() => auth.user?.id, async account => {
   error.value = ''
   mode.value = selected.value = 'simple'
   if (!account || !plannerQuantityEnabled) return
-  repository = createPlannerRepository(getSupabase(), account, { quantity: true })
+  repository = createPlannerRepository(plannerTransport(account, () => version === generation && auth.user?.id === account),
+    account, { quantity: true })
   await reload(repository, version)
 }, { immediate: true, flush: 'sync' })
 
@@ -46,10 +48,10 @@ async function reload(repo, version, probe = false) {
     mode.value = selected.value = data.settings.quantity_history_mode
     ready.value = true
     return true
-  } catch {
+  } catch (cause) {
     if (version === generation) {
       available.value = repo.quantityAvailable()
-      error.value = 'Не вдалося завантажити налаштування Planner.'
+      error.value = isPlannerNotSent(cause) ? cause.message : 'Не вдалося завантажити налаштування Planner.'
     }
     return false
   }
@@ -58,10 +60,13 @@ async function reload(repo, version, probe = false) {
 async function retryLoad() {
   if (!repository || busy.value) return
   const version = generation
+  const desired = selected.value === mode.value ? null : selected.value
   busy.value = true
   saved.value = false
   error.value = ''
-  try { await reload(repository, version, true) }
+  try {
+    if (await reload(repository, version, true) && version === generation && desired !== null) selected.value = desired
+  }
   finally { if (version === generation) busy.value = false }
 }
 
@@ -74,13 +79,21 @@ async function save() {
   error.value = ''
   saved.value = false
   try {
-    const result = await repo.quantityMode(desired, revision).catch(() => null)
+    const result = await repo.quantityMode(desired, revision).catch(cause => {
+      if (isPlannerNotSent(cause)) throw cause
+      return null
+    })
     if (version !== generation) return
     const loaded = await reload(repo, version)
     if (version !== generation) return
     if (loaded && mode.value === desired && result !== 'conflict') saved.value = true
     else if (loaded) error.value = 'Стан налаштувань змінився або запис не підтверджено. Перевірте актуальний режим перед новим вибором.'
     else if (result === 'applied') error.value = 'Налаштування збережено. Оновіть сторінку налаштувань перед наступною зміною.'
+  } catch (cause) {
+    if (version === generation) {
+      ready.value = false
+      error.value = cause.message
+    }
   } finally {
     if (version === generation) busy.value = false
   }

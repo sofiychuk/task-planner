@@ -1,15 +1,19 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import AuthAlert from './auth/AuthAlert.vue'
+import PlannerJournalNotice from './PlannerJournalNotice.vue'
 import PlannerQuantityFields from './PlannerQuantityFields.vue'
 import PlannerQuantityReviewChoices from './PlannerQuantityReviewChoices.vue'
 import { describeQuantityValue, displayQuantity, quantityBounds, quantityConfig, quantityDecimal, quantityGoalFields, quantityMerge, quantityResolvedAction } from '../lib/planner-quantity.js'
-import { formatCalendarDay, isCalendarDay } from '../lib/planner.js'
+import { formatCalendarDay, isCalendarDay, plannerWriteMessage } from '../lib/planner.js'
+import { staleActionBlock } from '../lib/planner-quantity-journal.js'
 
 const props = defineProps({
   command: { type: Object, required: true },
   item: { type: Object, default: null },
   disabled: Boolean,
+  journalAccess: Object,
+  outdated: Boolean,
   busy: Boolean,
   error: String,
   today: String,
@@ -28,6 +32,7 @@ const { action, payload, base } = props.command
 const config = ['configure', 'correct_goal'].includes(action)
 const execution = ['add_execution', 'edit_execution', 'delete_execution'].includes(action)
 const rejected = props.command.status === 'rejected'
+const stale = props.command.status === 'stale'
 const editableExecution = rejected && execution && action !== 'delete_execution'
 const editableDate = rejected && ['assign', 'repair'].includes(action)
 const editableConfig = rejected && (action === 'configure' ? payload.metric === 'count' : action === 'correct_goal' && !payload.reset)
@@ -35,6 +40,10 @@ const amount = ref(displayQuantity(payload.amount))
 const day = ref(payload.day ?? '')
 const useToday = ref(payload.day_intent === 'today')
 const title = ref(payload.title ?? '')
+const reason = ref(payload.reason ?? '')
+const historical = action === 'correct_execution'
+const changesExecution = ['edit_execution', 'delete_execution'].includes(action)
+const requiresEntry = changesExecution || historical
 const fields = ref({
   ...quantityGoalFields(payload), unit: payload.unit_label ?? '', step: displayQuantity(payload.step ?? '1'),
 })
@@ -44,6 +53,8 @@ const verb = {
   repair: 'Відновити план', rename: 'Перейменувати завдання', assign: 'Змінити планову дату',
   archive: 'Архівувати', restore: 'Відновити з архіву', delete: 'Видалити завдання назавжди',
   add_execution: 'Додати виконання', edit_execution: 'Виправити виконання', delete_execution: 'Видалити виконання',
+  complete_manual: 'Завершити завдання', reopen: 'Повторно відкрити завдання',
+  correct_execution: 'Виправити історичний запис',
 }[action]
 const revised = computed(() => {
   try {
@@ -71,6 +82,16 @@ const revised = computed(() => {
       if (payload.plan_goal) next.plan_goal = bounds(planFields.value)
       return { payload: next }
     }
+    if (historical) {
+      const next = { ...payload, reason: reason.value.trim() }
+      if (!next.reason) throw new Error('Поясніть причину корекції.')
+      if (payload.change_kind === 'amount') next.amount = quantityDecimal(amount.value)
+      if (payload.change_kind === 'date') {
+        if (!isCalendarDay(day.value) || day.value > props.today) throw new Error('Оберіть фактичну дату не пізніше сьогодні.')
+        next.day = day.value
+      }
+      return { payload: next }
+    }
     return { payload }
   } catch (cause) { return { error: cause.message } }
 })
@@ -78,22 +99,34 @@ const merge = computed(() => config && base && target && revised.value.payload
   ? quantityMerge(action, base, target, revised.value.payload) : null)
 watch(revised, () => { choices.value = {} }, { flush: 'sync' })
 const stopReason = computed(() => {
+  if (props.outdated) return 'Збережена спроба змінилася. Відкрийте звірку повторно.'
   if (!base || !verb) return 'Початкові дані для безпечної звірки недоступні.'
   if (!target || !props.item) return 'Завдання більше не доступне. Збережене введення можна переглянути, але не застосувати.'
-  if (target.archived_at && !['archive', 'restore', 'delete'].includes(action)) return 'Завдання в архіві. Застосувати цю дію зараз не можна.'
+  if (target.archived_at && !['archive', 'restore', 'delete', 'correct_execution'].includes(action)) return 'Завдання в архіві. Застосувати цю дію зараз не можна.'
   if (target.planner_version !== props.item.planner_version) return 'Дані знову змінилися. Відкрийте звірку повторно.'
+  const staleBlock = stale && staleActionBlock(action, target)
+  if (staleBlock) return staleBlock
   if (merge.value?.blocked) return merge.value.blocked
   if (props.command.reason === 'execution_consumed') return 'Запис уже видалено. Не можна застосувати цю команду повторно.'
+  if (props.command.reason === 'week_closed') return plannerWriteMessage('week_closed')
   if (execution && (base.metric !== target.metric || base.quantity_unit_id !== target.quantity_unit_id
     || base.occurrence?.id !== target.occurrence?.id)) return 'Метрика, одиниця або план змінилися. Введення можна використати лише в новій дії.'
+  if (changesExecution && entry.value) {
+    if (entry.value.voided) return 'Виконання анульовано. Його не можна редагувати або видалити.'
+    if (entry.value.historical) return 'Виконання захищено як історичне. Його не можна редагувати або видалити.'
+  }
+  if (historical && entry.value && (entry.value.voided || !entry.value.historical)) {
+    return 'Цей запис більше не доступний для історичної корекції.'
+  }
   return localError.value
 })
-const blocked = computed(() => props.disabled || props.busy || reading.value || Boolean(stopReason.value || revised.value.error)
+const blocked = computed(() => props.disabled || props.busy || reading.value || (requiresEntry && !entry.value)
+  || Boolean(stopReason.value || revised.value.error)
   || merge.value?.conflicts.some(field => !choices.value[field.key]))
 
 onMounted(async () => {
   dialog.value.showModal()
-  if (stopReason.value || !['edit_execution', 'delete_execution'].includes(action)) return
+  if (stopReason.value || !requiresEntry) return
   reading.value = true
   try {
     const result = await props.history(target, 0, payload.execution_id)
@@ -105,8 +138,12 @@ onMounted(async () => {
 })
 
 async function submit() {
-  if (blocked.value) return
+  if (blocked.value || props.journalAccess?.blocked) return
   const next = merge.value ? merge.value.resolve(choices.value) : revised.value.payload
+  if (stale && !next) {
+    localError.value = 'Після звірки змін для застосування немає. Закрийте діалог і архівуйте спробу без застосування.'
+    return
+  }
   if (next ? await props.confirm(props.command.id, quantityResolvedAction(action, next), target, next)
     : props.discard(props.command.id)) emit('close')
 }
@@ -119,7 +156,14 @@ async function submit() {
     <h2 id="quantity-review-heading" class="text-xl font-semibold">{{ rejected ? 'Виправити збережену дію' : 'Звірити збережену дію' }}</h2>
     <p class="mt-2">{{ verb }} · «{{ item?.title ?? base?.title ?? 'Завдання недоступне' }}»</p>
     <AuthAlert :message="stopReason || error" />
+    <PlannerJournalNotice :access="journalAccess" />
     <form class="mt-4 space-y-3 text-sm" @submit.prevent="submit">
+      <template v-if="stale">
+        <p>Початкову зміну не зафіксовано. Підтвердження надішле нову команду для актуальної версії.</p>
+        <p v-if="target">Поточна версія: {{ target.planner_version }} · {{
+          target.archived_at ? 'в архіві' : target.lifecycle?.state === 'completed_manual' ? 'завершено' : 'не в архіві'
+        }}</p>
+      </template>
       <p v-if="rejected" class="text-amber-800">
         {{ command.reason === 'invalid' ? 'Сервер відхилив збережене введення.' :
           `Сервер приймає фактичні дати не пізніше ${formatCalendarDay(command.reason.slice('choose_day:'.length), true)}.` }}
@@ -135,6 +179,18 @@ async function submit() {
         {{ payload.day_intent === 'today' ? 'сьогодні за часом сервера' : formatCalendarDay(payload.day, true) }}</p>
       <p v-if="entry">Поточний запис: {{ displayQuantity(entry.result_amount) }} {{ entry.quantity_unit_label }} ·
         {{ formatCalendarDay(entry.logical_day, true) }}</p>
+      <fieldset v-if="historical" :disabled="busy || disabled || !!stopReason" class="space-y-2">
+        <p v-if="payload.change_kind === 'void'">Запропоновано анулювати факт.</p>
+        <label v-if="payload.change_kind === 'amount'" class="block">Новий результат
+          <input v-model="amount" required class="block rounded border p-2" />
+        </label>
+        <label v-if="payload.change_kind === 'date'" class="block">Фактична дата
+          <input v-model="day" required type="date" class="block rounded border p-2" />
+        </label>
+        <label class="block">Пояснення
+          <textarea v-model="reason" required maxlength="2000" class="block rounded border p-2" />
+        </label>
+      </fieldset>
       <fieldset v-if="editableExecution" :disabled="busy || disabled || !!stopReason" class="space-y-2">
         <label class="block">Результат · {{ base?.quantity_unit_label }}
           <input v-model="amount" type="text" inputmode="decimal" required class="block w-full rounded border p-2" />
@@ -160,8 +216,8 @@ async function submit() {
       <PlannerQuantityReviewChoices v-if="merge" v-model="choices" :conflicts="merge.conflicts" :disabled="disabled || !!stopReason" />
       <div class="flex gap-3">
         <button type="button" :disabled="busy" class="rounded border px-4 py-2" @click="emit('close')">Закрити</button>
-        <button type="submit" :disabled="blocked" class="rounded bg-blue-700 px-4 py-2 text-white disabled:opacity-50">
-          {{ rejected ? 'Підтвердити виправлення' : 'Підтвердити після звірки' }}
+        <button type="submit" :disabled="blocked || journalAccess?.blocked" class="rounded bg-blue-700 px-4 py-2 text-white disabled:opacity-50">
+          {{ stale ? 'Підтвердити нову дію' : rejected ? 'Підтвердити виправлення' : 'Підтвердити після звірки' }}
         </button>
       </div>
     </form>

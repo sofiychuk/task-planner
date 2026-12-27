@@ -5,7 +5,9 @@ import { IDBFactory } from 'fake-indexeddb'
 import { effectScope, reactive, ref, watch } from 'vue'
 import { usePlanner } from '../src/composables/usePlanner.js'
 import { createCommandJournal, indexedCommandStore } from '../src/lib/command-journal.js'
-import { booleanDraftFingerprint, completionChoices, createDraftFingerprint, createPlannerRepository, duplicateTaskDraft, isCalendarDay, quantityHttpRejection } from '../src/lib/planner.js'
+import { createPlannerTransport, isPlannerNotSent } from '../src/lib/planner-transport.js'
+import { completionChoices, createDraftFingerprint, createPlannerRepository, duplicateTaskDraft, isCalendarDay, quantityHttpRejection } from '../src/lib/planner.js'
+import { staleActionBlock } from '../src/lib/planner-quantity-journal.js'
 import * as quantity from '../src/lib/planner-quantity.js'
 import { deferred, flush as flushVue, mountSfc } from './auth-test-utils.mjs'
 import { memoryStorage } from './planner-test-utils.mjs'
@@ -16,8 +18,10 @@ const {
 const today = '2026-12-08'
 const past = '2026-12-05'
 const config = { metric: 'count', unit_label: 'сторінки', step: '0.1', target_min: '0.1', target_max: '0.3' }
-const ready = state => state.ready.value && !state.busy.value ? Promise.resolve() : new Promise(resolve => {
-  const stop = watch([state.ready, state.busy], ([loaded, busy]) => { if (loaded && !busy) { stop(); resolve() } })
+const ready = state => state.ready.value && !state.busy.value && !state.journalChecking.value ? Promise.resolve() : new Promise(resolve => {
+  const stop = watch([state.ready, state.busy, state.journalChecking], ([loaded, busy, checking]) => {
+    if (loaded && !busy && !checking) { stop(); resolve() }
+  })
 })
 const singlePost = rpc => (...args) => {
   const result = rpc(...args)
@@ -44,6 +48,19 @@ test('Quantity keeps canonical decimals, validates precision before parsing and 
   assert.throws(() => shiftQuantity('9223372036854775807.9999', '0.0001', 1), /межу/)
   assert.equal(displayQuantity('0.3'), '0,3')
   assert.equal(quantityIdeal(quantityBounds('range', '0.0001', '0.0002')), '0.00015')
+})
+
+test('Quantity completion warning uses missing facts and the actual minimum, never an invented goal', () => {
+  const item = {
+    occurrence: { target_min: '1.0001', goal_override: { target_min: '1.0002', target_max: '2' } },
+    execution_count: '1', result_total: '1.0001',
+  }
+  assert.equal(quantity.confirmQuantityCompletion(item), true)
+  assert.equal(quantity.confirmQuantityCompletion({ ...item, result_total: '1.0002' }), false)
+  assert.equal(quantity.confirmQuantityCompletion({ ...item, result_total: '3' }), false)
+  const noMinimum = { ...item, occurrence: { target_min: null, target_max: '9' } }
+  assert.equal(quantity.confirmQuantityCompletion({ ...noMinimum, execution_count: '0', result_total: null }), true)
+  assert.equal(quantity.confirmQuantityCompletion({ ...noMinimum, result_total: '0' }), false)
 })
 
 test('All goal shapes and zero color policy are derived from records, not stored statuses', () => {
@@ -254,34 +271,26 @@ function fixture() {
     getSession: async () => ({ data: { session: { user: { id: sessionOwner }, access_token: `token-${sessionOwner}` } } }),
     getUser: async token => ({ data: { user: { id: verifiedOwner ?? token.slice('token-'.length) } } }),
   }
-  client.from = table => {
-    assert.equal(table, 'tasks')
-    const filters = []
-    return {
-      select(fields) { assert.equal(fields, 'id'); return this },
-      eq(field, value) { filters.push([field, value]); return this },
-      retry(enabled) { assert.equal(enabled, false); return this },
-      async setHeader(name, authorization) {
-        assert.equal(name, 'Authorization')
-        const [[ownerField, owner], [idField, id]] = filters
-        assert.equal(ownerField, 'user_id')
-        assert.equal(idField, 'id')
-        assert.equal(authorization, `Bearer token-${owner}`)
-        if (taskReadBarrier) {
-          const wait = taskReadBarrier
-          taskReadBarrier = null
-          wait.entered.resolve()
-          await wait.promise
-        }
-        if (nextTaskRead) {
-          const reply = nextTaskRead
-          nextTaskRead = null
-          return reply
-        }
-        return { status: 200, data: rows.get(id)?.owner === owner ? [{ id }] : [] }
-      },
-    }
-  }
+  client.proofTransport = (accountId, isCurrent) => createPlannerTransport({
+    supabaseUrl: 'https://planner.example', publishableKey: 'synthetic-key', auth: client.auth, accountId, isCurrent,
+    verifyUser: client.auth.getUser,
+    async fetchImpl(input, init) {
+      const url = new URL(input)
+      const id = url.searchParams.get('id').slice(3)
+      assert.equal(url.pathname, '/rest/v1/tasks')
+      assert.deepEqual(Object.fromEntries(url.searchParams), { select: 'id', user_id: `eq.${accountId}`, id: `eq.${id}` })
+      assert.equal(init.headers.get('Authorization'), `Bearer token-${accountId}`)
+      if (taskReadBarrier) {
+        const wait = taskReadBarrier
+        taskReadBarrier = null
+        wait.entered.resolve()
+        await wait.promise
+      }
+      const reply = nextTaskRead ?? { status: 200, data: rows.get(id)?.owner === accountId ? [{ id }] : [] }
+      nextTaskRead = null
+      return new Response(JSON.stringify(reply.error ?? reply.data), { status: reply.status })
+    },
+  })
   return {
     rows, calls, client, deleted, executions,
     lose(action, commit) { loss = { action, commit } },
@@ -303,10 +312,52 @@ async function page(db, storage = memoryStorage(), auth = reactive({ user: { id:
   if (!factories.has(storage)) factories.set(storage, new IDBFactory())
   journal ??= createCommandJournal({ store: indexedCommandStore({ indexedDB: factories.get(storage) }) })
   const scope = effectScope()
-  const state = scope.run(() => usePlanner({ client: db.client, storage, auth, enableQuantity: true, journal }))
+  const createTransport = (account, isCurrent) => ({ ...db.client,
+    quantityTaskAbsent: db.client.proofTransport?.(account, isCurrent).quantityTaskAbsent })
+  const state = scope.run(() => usePlanner({ createTransport, storage, auth, enableQuantity: true, journal }))
   await ready(state)
   return { state, storage, journal, auth, stop: () => scope.stop() }
 }
+
+test('D1: old RPC keeps the attempt blocked; after a fresh proof only reviewed input can admit a successor', async t => {
+  const db = fixture(), a = await page(db)
+  t.after(a.stop)
+  const task = crypto.randomUUID()
+  db.rows.set(task, { id: task, title: 'Original', owner: 'A', metric: 'count',
+    planner_version: '0', snapshot_compatible: true, occurrence: { id: task }, quantity_unit_id: 'unit' })
+  assert.equal(await a.state.reload(), true)
+  const mutations = () => db.calls.filter(c => c.args.p_request_id)
+  db.lose('rename', false)
+  assert.equal(await a.state.rename(a.state.items.value[0], 'Preserved'), false)
+  const original = mutations().at(-1).args
+  db.rows.get(task).planner_version = '1'
+  assert.equal(await a.state.retryQuantityAttempt(original.p_request_id), false)
+  assert.deepEqual(mutations().at(-1).args, original)
+  assert.equal(a.state.quantityAttempts.value[0].status, undefined)
+  const b = await page(db, a.storage)
+  t.after(b.stop)
+  assert.equal(b.state.quantityAttempts.value[0].status, undefined)
+  db.reject('rename', 'stale_version')
+  assert.equal(await b.state.retryQuantityAttempt(original.p_request_id), false)
+  assert.deepEqual(mutations().at(-1).args, original)
+  const [reviewed] = b.state.quantityAttempts.value
+  assert.equal(reviewed.status, 'stale')
+  const fresh = b.state.items.value[0], before = mutations().length
+  assert.equal(await b.state.changeQuantity('rename', fresh, reviewed.payload, reviewed.id), false)
+  assert.equal(await b.state.changeQuantity('rename', fresh, reviewed.payload, reviewed.id,
+    undefined, undefined, { ...reviewed, accountId: 'B' }), false)
+  assert.equal(mutations().length, before)
+  assert.equal(await b.state.changeQuantity('rename', fresh, reviewed.payload, reviewed.id, undefined, undefined, reviewed), true)
+  assert.equal(mutations().length, before + 1)
+  const sent = mutations().at(-1).args
+  assert.notEqual(sent.p_request_id, original.p_request_id)
+  assert.equal(sent.p_version, '1')
+  assert.deepEqual(sent.p_payload, original.p_payload)
+  const [{ row }] = b.state.staleAttemptHistory.value
+  assert.equal(row.state, 'replaced')
+  assert.equal(row.successor, sent.p_request_id)
+  assert.deepEqual(row.command.payload, original.p_payload)
+})
 
 test('Quantity creation drafts survive acknowledgement loss, remount, defer and explicit recovery without downgrading to Boolean', async () => {
   const db = fixture()
@@ -468,7 +519,7 @@ test('Create submission keeps the form account, kind, and draft ID when storage 
     t.after(context.stop)
     const { state, storage, auth } = context
     const bound = { accountId: 'A', id: null, mode: 'new', quantity, title: 'Typed intent' }
-    const draft = { id: 'another', title: 'Other tab', day: past, protocol: quantity ? 1 : 2 }
+    const draft = { id: crypto.randomUUID(), title: 'Other tab', day: past, protocol: quantity ? 1 : 2 }
     if (quantity) storage.setItem(`planner:pending:A:${draft.id}`, JSON.stringify(draft))
     else {
       await context.journal.importLegacy('A', [{
@@ -478,7 +529,7 @@ test('Create submission keeps the form account, kind, and draft ID when storage 
     }
     const countWrites = () => db.calls.filter(call => call.args.p_task_id != null).length
     assert.equal(await state.create(past, quantity ? config : null, bound), false)
-    assert.match(state.error.value, /іншій вкладці/)
+    assert.match(state.error.value, /звірте/i)
     assert.equal(countWrites(), 0)
     auth.user = { id: 'B' }
     await ready(state)
@@ -491,15 +542,15 @@ test('Create submission keeps the form account, kind, and draft ID when storage 
 test('A Boolean form cannot replay an altered localStorage payload under the same draft UUID', async t => {
   const db = fixture()
   const storage = memoryStorage()
-  const draft = { id: 'draft', title: 'Original', protocol: 1, day: past }
-  const key = 'planner:pending:A:draft'
+  const draft = { id: crypto.randomUUID(), title: 'Original', protocol: 1, day: past }
+  const key = `planner:pending:A:${draft.id}`
   storage.setItem(key, JSON.stringify(draft))
   const { state, stop } = await page(db, storage)
   t.after(stop)
-  const bound = { accountId: 'A', ...draft, quantity: false, mode: 'retry', fingerprint: booleanDraftFingerprint(draft) }
+  const bound = { accountId: 'A', ...draft, quantity: false, mode: 'retry', draftRevision: 0, fingerprint: createDraftFingerprint(draft) }
   storage.setItem(key, JSON.stringify({ ...draft, title: 'Changed elsewhere' }))
   assert.equal(await state.create(past, null, bound), false)
-  assert.match(state.error.value, /іншій вкладці/)
+  assert.match(state.error.value, /звірте/i)
   assert.equal(db.calls.some(call => call.args.p_task_id === draft.id), false)
 })
 
@@ -618,27 +669,22 @@ test('A task outside the Planner list or archived still prevents delete reconcil
   }
 })
 
-test('Direct absence check pins the verified owner token on the actual SDK request', async () => {
+test('Direct absence check pins the verified owner token on the actual PostgREST request', async () => {
   const headers = []
-  const sdk = createClient('https://planner.example', 'synthetic-key', {
-    accessToken: async () => 'other-account-token',
-    global: { fetch: async (url, request) => {
+  const client = createPlannerTransport({
+    supabaseUrl: 'https://planner.example', publishableKey: 'synthetic-key', accountId: 'A', isCurrent: () => true,
+    auth: { getSession: async () => ({ data: { session: { access_token: 'owner-token', user: { id: 'A' } } } }) },
+    verifyUser: async token => {
+      assert.equal(token, 'owner-token')
+      return { data: { user: { id: 'A' } } }
+    },
+    fetchImpl: async (url, request) => {
       assert.equal(new URL(url).pathname, '/rest/v1/tasks')
       assert.deepEqual(Object.fromEntries(new URL(url).searchParams), { select: 'id', user_id: 'eq.A', id: 'eq.task' })
       headers.push(new Headers(request.headers).get('authorization'))
       return new Response('[]', { headers: { 'content-type': 'application/json' } })
-    } },
-  })
-  const client = {
-    from: sdk.from.bind(sdk),
-    auth: {
-      getSession: async () => ({ data: { session: { access_token: 'owner-token', user: { id: 'A' } } } }),
-      getUser: async token => {
-        assert.equal(token, 'owner-token')
-        return { data: { user: { id: 'A' } } }
-      },
     },
-  }
+  })
   assert.equal(await createPlannerRepository(client, 'A', { quantity: true }).quantityTaskAbsent('task'), true)
   assert.deepEqual(headers, ['Bearer owner-token'])
 })
@@ -660,6 +706,49 @@ test('Initial unavailable delete does not reconcile until the saved command is e
   assert.equal(state.quantityAttempts.value[0].id, attempt.id)
   assert.equal(await state.retryQuantityAttempt(attempt.id), true)
 })
+
+for (const { action, metric = 'count', fact, reason: expected } of [
+  ...['edit_execution', 'delete_execution'].flatMap(action => [
+    { action, fact: { historical: true, voided: false }, reason: /захищено як історичне/ },
+    { action, fact: { historical: false, voided: true }, reason: /анульовано/ },
+    { action, fact: { historical: false, voided: false } },
+  ]),
+  { action: 'correct_execution', metric: 'binary', fact: { historical: true, voided: false } },
+  { action: 'correct_execution', fact: { historical: true, voided: false } },
+]) {
+  test(`P2: ${action} ${metric} historical=${fact.historical} voided=${fact.voided}`, async t => {
+    const item = { id: 'task', planner_version: '2', metric, occurrence: { id: 'occurrence' } }
+    const payload = { execution_id: 'fact', ...(action === 'edit_execution' && { amount: '3', day: past }),
+      ...(action === 'correct_execution' && { change_kind: 'amount', amount: '0', reason: 'Збережене пояснення' }) }
+    const confirmed = []
+    const result = deferred()
+    const props = {
+      item, today, command: { id: 'original', status: 'stale', action, payload, base: item },
+      history: (...args) => {
+        assert.deepEqual(args, [item, 0, 'fact'])
+        return result.promise
+      },
+      confirm: (...args) => { confirmed.push(args); return true },
+    }
+    let mount
+    const dialog = await mountSfc('../src/components/PlannerQuantityAttemptDialog.vue', {}, ['dialog', 'submit', 'blocked', 'stopReason'], {
+      ...quantity, isCalendarDay, staleActionBlock, defineProps: () => props, defineEmits: () => () => {},
+      onMounted: callback => { mount = callback },
+    })
+    t.after(dialog.unmount)
+    dialog.state.dialog.value = { showModal() {} }
+    const loading = mount()
+    assert.equal(dialog.state.blocked.value, true)
+    await dialog.state.submit()
+    assert.deepEqual(confirmed, [])
+    result.resolve({ status: 'ok', rows: [{ id: 'fact', ...fact }] })
+    await loading
+    assert.equal(Boolean(dialog.state.blocked.value), Boolean(expected))
+    if (expected) assert.match(dialog.state.stopReason.value, expected)
+    await dialog.state.submit()
+    assert.deepEqual(confirmed, expected ? [] : [['original', action, item, payload]])
+  })
+}
 
 for (const rejection of ['choose_day', 'invalid']) {
   test(`Restored ${rejection} preserves input; an explicit correction creates a new request on the reviewed version`, async t => {
@@ -937,7 +1026,9 @@ for (const action of ['create', 'add_execution']) {
         assert.equal(await replay(after.state, original), false)
         const latest = await lookup(after, original)
         assert.ok(latest.journalVersion > row.journalVersion)
-        assert.deepEqual({ ...latest, journalVersion: row.journalVersion }, row)
+        assert.deepEqual({ ...latest, journalVersion: row.journalVersion, evidence: row.evidence }, row)
+        assert.deepEqual(latest.evidence.attempts.map(attempt => attempt.result.reason ?? attempt.result.type),
+          ['unknown', 'invalid', 'unknown', 'invalid'])
         assert.deepEqual(command(after.state), original)
         assert.equal(count(db), Number(committed))
         if (!creating) {
@@ -1019,7 +1110,9 @@ for (const action of ['create', 'add_execution']) {
     assert.equal(await replay(restored.state, original), true)
     assert.deepEqual(writes(db)[1], writes(db)[0])
     assert.equal(count(db), 1)
-    assert.equal(restored.storage.getItem(slot(original)), null)
+    assert.equal(restored.storage.getItem(slot(original)), legacy.getItem(slot(original)))
+    await restored.state.reload()
+    assert.equal(command(restored.state), creating ? null : undefined, 'retained source cannot reopen the terminal intent')
   })
 
   test(`${action}: a delayed HTTP rejection is not definitive once another tab has retried`, async t => {
@@ -1323,7 +1416,7 @@ test('Settings use owner-scoped CAS and refresh instead of retrying a stale writ
     },
   }
   const mount = () => mountSfc('../src/views/SettingsView.vue', auth, ['mode', 'selected', 'save', 'saved'],
-    { getSupabase: () => client, plannerQuantityEnabled: true, createPlannerRepository })
+    { plannerTransport: () => client, isPlannerNotSent, plannerQuantityEnabled: true, createPlannerRepository })
   const view = await mount()
   t.after(view.unmount)
   await flush()

@@ -106,9 +106,13 @@ test('Dashboard, Planner and Settings render distinct content after normal navig
     auth, error: '', busy: false, ready: true, pending: null, selectedDay: '2026-12-02',
     undated: [], selected: [], archived: [], needsReload: false, blocked: false,
     draftNeedsRecovery: false, recoverDraft() {},
-    postponedDrafts: [], postponeDraft() {}, resumeDraft() {}, discardDraft() {},
+     postponedDrafts: [], postponeDraft() {}, resumeDraft() {}, discardDraft() {},
+      draftChecks: [], draftConflicts: [], verifyDraft() {},
+      journalEntries: [], reconciliationCandidate: null, checkDraft() {}, confirmDraft() {},
     completion: null, showArchive: false, deleteTarget: null,
-    quantityAvailable: false, quantityAttempts: [], quantityNotice: '', configItem: null, quantity: null, configure() {}, review: null,
+    quantityAvailable: false, quantityAttempts: [], quantityNotice: '', staleAttemptHistory: [],
+    configItem: null, quantity: null, configure() {}, review: null,
+    oldestOpenWeek: '', history: null, journalAccess: { blocked: false, message: '' },
     formatCalendarDay, reload() {}, create() {}, moveDay() {}, cancelDelete() {}, confirmDelete() {},
   })
   views.PlannerView.components = {
@@ -118,6 +122,7 @@ test('Dashboard, Planner and Settings render distinct content after normal navig
     PlannerCompletionDialog: () => h('dialog'),
     PlannerQuantityConfigDialog: () => h('dialog'),
     PlannerQuantityAttemptDialog: () => h('dialog'),
+    PlannerJournalNotice: () => null,
     PlannerTaskCard: () => h('li'),
   }
   views.SettingsView.setup = () => ({

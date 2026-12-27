@@ -4,6 +4,7 @@ import AuthAlert from './auth/AuthAlert.vue'
 import AppSpinner from './ui/AppSpinner.vue'
 import PlannerCalendarButton from './PlannerCalendarButton.vue'
 import PlannerQuantityFields from './PlannerQuantityFields.vue'
+import PlannerJournalNotice from './PlannerJournalNotice.vue'
 import { createDraftFingerprint, formatCalendarDay } from '../lib/planner.js'
 import { displayQuantity, quantityConfig, quantityGoalFields } from '../lib/planner-quantity.js'
 
@@ -12,8 +13,16 @@ const props = defineProps({
   ready: Boolean,
   busy: Boolean,
   disabled: Boolean,
+  journalAccess: Object,
   pending: { type: Object, default: null },
   postponedDrafts: { type: Array, default: () => [] },
+  draftChecks: { type: Array, default: () => [] },
+  draftConflicts: { type: Array, default: () => [] },
+  journalEntries: { type: Array, default: () => [] },
+  reconciliationCandidate: Object,
+  verifyDraft: Function,
+  checkDraft: Function,
+  confirmDraft: Function,
   draftNeedsRecovery: Boolean,
   quantityAvailable: Boolean,
   error: { type: String, default: '' },
@@ -50,7 +59,8 @@ const draftMode = draft => !draft ? 'new' : props.draftNeedsRecovery ? 'recover'
 const matchesDraft = (bound, draft) => bound?.id === (draft?.id ?? null)
   && (!draft || (bound?.quantity === (draft.protocol === 2) && bound?.fingerprint === createDraftFingerprint(draft)))
 const draftMoved = computed(() => Boolean(binding.value && (binding.value.accountId !== props.accountId
-  || !matchesDraft(binding.value, props.pending) || binding.value.mode !== draftMode(props.pending))))
+  || !matchesDraft(binding.value, props.pending) || binding.value.mode !== draftMode(props.pending)
+  || binding.value.draftRevision !== props.pending?.draftRevision)))
 const recovery = computed(() => binding.value?.mode === 'recover')
 const correction = computed(() => binding.value?.mode === 'correct')
 const savedForm = computed(() => Boolean(binding.value?.id))
@@ -58,9 +68,13 @@ const lockedDraft = computed(() => savedForm.value && !correction.value)
 const needsChoice = computed(() => draftMoved.value || interrupted.value || Boolean(ownAdmission.value))
 const canOpenOwnAdmission = computed(() => Boolean(ownAdmission.value)
   && ownAdmission.value.accountId === props.accountId && matchesDraft(ownAdmission.value, props.pending))
+const canContinue = computed(() => !ownAdmission.value && binding.value?.accountId === props.accountId
+  && matchesDraft(binding.value, props.pending) && binding.value?.mode === draftMode(props.pending)
+  && !props.pending?.disputed)
 const previewOnly = computed(() => days.value.length > 0 || executionType.value === 'duration'
   || (executionType.value === 'quantity' && !props.quantityAvailable))
-const blocked = computed(() => props.busy || props.disabled || !props.ready || previewOnly.value)
+const blocked = computed(() => props.busy || props.disabled || props.journalAccess?.blocked
+  || !props.ready || previewOnly.value || props.pending?.disputed)
 
 watch(executionType, () => {
   minimum.value = ''
@@ -91,6 +105,7 @@ function bindDraft(draft, initialDraft = null) {
   binding.value = {
     accountId: props.accountId, id: draft?.id ?? null,
     quantity: draft?.protocol === 2, mode: draftMode(draft), fingerprint: createDraftFingerprint(draft),
+    draftRevision: draft?.draftRevision,
   }
   resetAdvanced()
   const savedQuantity = draft?.quantity ?? initialDraft?.quantity
@@ -104,10 +119,10 @@ function bindDraft(draft, initialDraft = null) {
 }
 
 async function open(initialDraft = null) {
-  if (!props.ready || props.busy || props.disabled || dialog.value.open || (initialDraft && props.pending)) return
+  if (!props.ready || props.busy || props.disabled || props.journalAccess?.opening || dialog.value.open || (initialDraft && props.pending)) return
   bindDraft(props.pending, initialDraft)
   await nextTick()
-  if (!binding.value || !props.ready || props.busy || props.disabled || !dialog.value || dialog.value.open) return
+  if (!binding.value || !props.ready || props.busy || props.disabled || props.journalAccess?.opening || !dialog.value || dialog.value.open) return
   dialog.value.showModal()
 }
 
@@ -117,12 +132,19 @@ function close() {
 
 function managePending(action) {
   const draft = props.pending
-  if (!draft || props.busy || (dialog.value.open && needsChoice.value)) return
+  if (!draft || props.busy || props.journalAccess?.blocked || (dialog.value.open && needsChoice.value)) return
   const bound = binding.value
   const accountId = props.accountId
-  const changed = action === 'postpone' ? props.postponeDraft(draft.id, accountId) : props.discardDraft(draft.id, accountId)
+  const changed = action === 'postpone' ? props.postponeDraft(draft.id, accountId, draft.journalVersion)
+    : props.discardDraft(draft.id, accountId, draft.journalVersion)
   const finish = ok => { if (ok && binding.value === bound && props.accountId === accountId) close() }
   return typeof changed?.then === 'function' ? changed.then(finish) : finish(changed)
+}
+
+function continueWithInput() {
+  if (!canContinue.value) return
+  binding.value = { ...binding.value, draftRevision: props.pending?.draftRevision }
+  interrupted.value = false
 }
 
 async function submit() {
@@ -138,7 +160,7 @@ async function submit() {
   let admitted = null
   const expected = {
     accountId: bound.accountId, id: bound.id, quantity: executionType.value === 'quantity',
-    title: title.value, day: day.value, mode, fingerprint: bound.fingerprint,
+      title: title.value, day: day.value, mode, fingerprint: bound.fingerprint, draftRevision: bound.draftRevision,
     onJournalConflict() {
       if (binding.value === bound) interrupted.value = true
     },
@@ -173,38 +195,120 @@ watch(() => props.accountId, () => {
 }, { flush: 'sync' })
 
 defineExpose({ open })
+
+function conflictText(copy) {
+  const row = copy.row
+  const command = row?.command
+  return JSON.stringify({
+    schema: 2, uuid: row?.id ?? copy.id, originalUuid: copy.origin ?? row?.originalId ?? command?.id,
+    group: row?.group, originalGroup: row?.originalGroup, kind: row?.kind, state: row?.state,
+    command, draft: row?.draft, base: row?.base, reason: copy.reason ?? row?.reason,
+    intentAvailability: copy.intentAvailability,
+    intentNotice: copy.intentAvailability === 'unavailable_legacy'
+      ? 'Попередня версія журналу не зберегла початкову команду; її аргументи недоступні.' : undefined,
+    marker: copy.marker, reasons: copy.reasons, members: copy.members,
+    ancestors: copy.ancestors ?? row?.ancestors, predecessor: row?.predecessor,
+    successor: row?.successor, legacySuccessors: row?.legacySuccessors, consumed: copy.proof || undefined,
+    observed: row?.observed, acknowledgement: row?.ackEvidence, observedResponses: copy.evidence,
+    unassigned: copy.unassigned, acceptedSnapshot: row?.reconciledExplicitly,
+    sources: row?.legacySources?.map(source => ({ key: source.key, raw: source.raw, ancestors: source.ancestors, proof: source.proof })),
+    sourceKey: copy.key, source: copy.raw,
+  }, null, 2)
+}
+
+const recordSections = computed(() => [
+  { key: 'conflicts', label: 'Суперечливі збережені чернетки', records: props.draftConflicts },
+  { key: 'unresolved', label: 'Збережені наміри та докази', records: props.journalEntries },
+].filter(section => section.records.length))
+
+async function copyConflict(event) {
+  const field = event.currentTarget.previousElementSibling
+  if (!field) return
+  try { await navigator.clipboard.writeText(field.value) } catch {
+    field.focus()
+    field.select()
+  }
+}
 </script>
 
 <template>
-  <div class="space-y-2">
+  <div class="space-y-2" aria-label="Журнал команд Planner" :aria-busy="journalAccess?.checking">
     <button
-      type="button" aria-haspopup="dialog" :disabled="busy || disabled || !ready"
+      type="button" aria-haspopup="dialog" :disabled="busy || disabled || !ready || journalAccess?.opening"
       class="rounded-lg bg-blue-600 px-4 py-3 font-medium text-white disabled:opacity-50"
       @click="open()"
     >{{ draftNeedsRecovery || pending?.rejected ? 'Відкрити збережену чернетку' : pending ? 'Повторити створення' : '+ Створити завдання' }}</button>
     <p v-if="draftNeedsRecovery" class="text-sm text-amber-800">
       Чернетку «{{ pending.title }}» збережено. Її можна явно зберегти як нове завдання.
     </p>
+    <p v-else-if="pending?.rejected === 'week_closed'" class="text-sm text-amber-800">
+      Тиждень для чернетки «{{ pending.title }}» закрито. Оберіть іншу дату або залиште завдання без дати.
+    </p>
     <p v-else-if="pending?.rejected" class="text-sm text-amber-800">
       Створення «{{ pending.title }}» відхилено. Чернетку можна виправити.
+    </p>
+    <p v-else-if="pending?.disputed" class="text-sm text-amber-800">
+      Серверні відповіді суперечать одна одній. Чернетку збережено для звірки.
     </p>
     <p v-else-if="pending" class="text-sm text-amber-800">
       Створення «{{ pending.title }}» ще не підтверджено. Повторна спроба використає те саме завдання.
     </p>
     <div v-if="pending" class="flex flex-wrap gap-3">
-      <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="busy" @click="managePending('postpone')">Відкласти чернетку</button>
-      <button v-if="pending.protocol !== 2 || pending.rejected || draftNeedsRecovery" type="button" class="text-red-700 underline disabled:opacity-50" :disabled="busy" @click="managePending('discard')">Видалити лише чернетку</button>
+      <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="busy || journalAccess?.blocked" @click="managePending('postpone')">Відкласти чернетку</button>
+      <button v-if="pending.protocol === 1 && !pending.rejected && !draftNeedsRecovery" type="button"
+        class="text-blue-700 underline" :disabled="busy || disabled || !ready || journalAccess?.blocked"
+        @click="checkDraft?.(pending.id, accountId, pending.journalVersion)">Звірити зі списком</button>
+      <button v-if="pending.rejected || draftNeedsRecovery" type="button" class="text-red-700 underline disabled:opacity-50" :disabled="busy || journalAccess?.blocked" @click="managePending('discard')">Видалити лише чернетку</button>
     </div>
     <section v-if="postponedDrafts.length" aria-label="Відкладені чернетки" class="space-y-1 text-sm">
       <h2 class="font-medium">Відкладені чернетки</h2>
       <ul class="space-y-1">
         <li v-for="draft in postponedDrafts" :key="draft.id" class="flex flex-wrap gap-x-3">
           <span>{{ draft.title }}</span>
-          <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="busy || Boolean(pending)" @click="resumeDraft(draft.id)">Повернути до створення</button>
-          <button v-if="draft.protocol !== 2 || draft.rejected" type="button" class="text-red-700 underline disabled:opacity-50" :disabled="busy" @click="discardDraft(draft.id)">Видалити лише чернетку</button>
+          <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="busy || journalAccess?.blocked || Boolean(pending)" @click="resumeDraft(draft.id, accountId, draft.journalVersion)">Повернути до створення</button>
+          <button v-if="draft.rejected || draft.recoverable" type="button" class="text-red-700 underline disabled:opacity-50" :disabled="busy || journalAccess?.blocked" @click="discardDraft(draft.id, accountId, draft.journalVersion)">Видалити лише чернетку</button>
         </li>
       </ul>
     </section>
+
+    <section v-if="draftChecks.length" aria-label="Чернетки для звірки" class="space-y-2 text-sm">
+      <h2 class="font-medium">Чернетки для звірки</h2>
+      <ul class="space-y-2">
+        <li v-for="draft in draftChecks" :key="draft.id" class="rounded border p-2">
+          <p>«{{ draft.title }}» · {{ draft.day ?? 'Без дати' }} · {{ draft.id }}</p>
+          <p v-if="draft.observed">
+            У списку: «{{ draft.observed.title }}» · {{ draft.observed.day ?? 'Без дати' }}.
+            Дані могли змінитися після створення; вони не підтверджують збережений намір.
+          </p>
+          <p v-else-if="draft.state === 'disputed'">Серверні відповіді суперечать одна одній. Повтор заблоковано.</p>
+          <p v-else-if="draft.reason === 'draft_missing'">Завдання для завершення чернетки не знайдено. Це не дозвіл створити новий UUID.</p>
+          <p v-else>Не всі відповіді вдалося звірити. Точний повтор може виконати збережену команду.</p>
+          <button v-if="draft.state !== 'disputed'" type="button" class="mr-3 text-blue-700 underline disabled:opacity-50"
+            :disabled="busy || disabled || !ready || journalAccess?.blocked" @click="checkDraft?.(draft.id, accountId, draft.journalVersion)"
+          >Звірити зі списком</button>
+          <button v-if="['acknowledged', 'observed'].includes(draft.state)" type="button" class="text-blue-700 underline disabled:opacity-50"
+            :disabled="busy || disabled || !ready || journalAccess?.blocked" @click="verifyDraft?.(draft.id, accountId, draft.draftRevision)"
+          >Звірити точним повтором</button>
+        </li>
+      </ul>
+    </section>
+
+    <section v-if="reconciliationCandidate" aria-label="Підтвердження звірки" class="rounded border p-2 text-sm">
+      <p>У списку знайдено «{{ reconciliationCandidate.title }}» · {{ reconciliationCandidate.day ?? 'Без дати' }}.
+        Результат кожного окремого запиту не встановлено. Чернетка й докази залишаться в журналі.</p>
+      <button type="button" class="text-blue-700 underline" :disabled="busy || journalAccess?.blocked"
+        @click="confirmDraft?.(reconciliationCandidate.id, accountId)">Прийняти збіг і закрити чернетку</button>
+    </section>
+
+    <details v-for="section in recordSections" :key="section.key" class="space-y-2 rounded border border-amber-300 p-2 text-sm">
+      <summary>{{ section.label }}</summary>
+      <p>Варіанти можна переглянути й скопіювати. Їх не буде надіслано або видалено автоматично.</p>
+      <div v-for="(copy, index) in section.records" :key="index" class="space-y-1">
+        <textarea :aria-label="`Збережений варіант ${index + 1}`" :value="conflictText(copy)"
+          class="w-full rounded border p-2 font-mono" rows="5" readonly />
+        <button type="button" class="text-blue-700 underline" @click="copyConflict">Скопіювати варіант {{ index + 1 }}</button>
+      </div>
+    </details>
 
     <dialog
       ref="dialog" aria-labelledby="create-task-heading"
@@ -220,18 +324,19 @@ defineExpose({ open })
         >×</button>
       </div>
       <form class="mt-3 space-y-4" @submit.prevent="submit">
+        <PlannerJournalNotice :access="journalAccess" />
         <AuthAlert v-if="error && (attempted || savedForm)" :message="error" />
         <AuthAlert :message="quantityError" />
         <AuthAlert v-if="needsChoice && !ownAdmission" message="В іншій вкладці змінилася активна чернетка. Ваше введення залишено у формі й не буде надіслано замість неї." />
         <div v-if="needsChoice" class="space-y-2">
           <button v-if="canOpenOwnAdmission" type="button" class="text-blue-700 underline" :disabled="busy"
             @click="bindDraft(pending)">Відкрити чернетку цієї спроби</button>
-          <button v-else-if="!ownAdmission && !draftMoved" type="button" class="text-blue-700 underline" :disabled="busy"
-            @click="interrupted = false">Продовжити з цим введенням</button>
+          <button v-else-if="canContinue" type="button" class="text-blue-700 underline" :disabled="busy"
+            @click="continueWithInput">Продовжити з цим введенням</button>
           <p v-else class="text-sm text-amber-800">Дочекайтеся повернення чернетки або закрийте форму, щоб вибрати іншу дію.</p>
         </div>
         <p v-if="recovery" class="text-sm text-amber-800">
-          Буде створено нове завдання. Старий запис та його історію не буде відновлено.
+          Якщо зберегти чернетку як нове завдання, старий запис та його історію не буде відновлено.
         </p>
         <div>
           <label for="task-title" class="mb-3 block text-sm font-medium text-slate-600">Назва завдання</label>
@@ -339,7 +444,7 @@ defineExpose({ open })
         >{{ recovery ? 'Зберегти як нове завдання' : correction ? 'Зберегти виправлену чернетку' : savedForm ? 'Повторити створення' : 'Створити завдання' }}</button>
         <div v-if="savedForm && !needsChoice" class="flex flex-wrap gap-3">
           <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="busy" @click="managePending('postpone')">Відкласти чернетку</button>
-          <button v-if="!binding.quantity || correction || recovery" type="button"
+          <button v-if="pending?.rejected || draftNeedsRecovery" type="button"
             class="text-red-700 underline disabled:opacity-50" :disabled="busy" @click="managePending('discard')">Видалити лише чернетку</button>
         </div>
       </form>

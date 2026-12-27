@@ -3,6 +3,7 @@ import { createClient } from '@supabase/supabase-js'
 import { captureAuthUrlState } from './auth-redirect'
 import { getUserWithToken, updatePasswordWithToken } from './password-update'
 import { createAuthStorage, importIncomingSession } from './incoming-session'
+import { createPlannerTransport } from './planner-transport.js'
 
 // Clean even when configuration is missing and startup cannot continue.
 captureAuthUrlState()
@@ -37,6 +38,13 @@ export function getSupabase() {
 
 export function establishIncomingSession(credentials) {
     return importIncomingSession({ ...authConfig, storage, storageKey, credentials })
+}
+
+export function plannerTransport(accountId, isCurrent) {
+    return createPlannerTransport({
+        ...authConfig, accountId, isCurrent, auth: getSupabase().auth,
+        verifyUser: accessToken => getUserWithToken({ ...authConfig, accessToken }),
+    })
 }
 
 export function verifyPasswordAccount(options) {

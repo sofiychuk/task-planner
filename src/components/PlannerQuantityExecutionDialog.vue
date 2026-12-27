@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import AuthAlert from './auth/AuthAlert.vue'
+import PlannerJournalNotice from './PlannerJournalNotice.vue'
 import { completionChoices, formatCalendarDay, isCalendarDay } from '../lib/planner.js'
 import { displayQuantity, quantityDecimal, shiftQuantity } from '../lib/planner-quantity.js'
 
@@ -11,6 +12,7 @@ const props = defineProps({
   today: { type: String, required: true },
   busy: Boolean,
   disabled: Boolean,
+  journalAccess: Object,
   pending: Boolean,
   error: { type: String, default: '' },
   readEntry: { type: Function, required: true },
@@ -62,7 +64,7 @@ async function review() {
 }
 
 async function submit() {
-  if (blocked.value || stale.value) return
+  if (blocked.value || props.journalAccess?.blocked || stale.value) return
   localError.value = ''
   if (props.removing) {
     if (await props.remove(base.value, props.entry.id, markAdmitted)) emit('close')
@@ -84,6 +86,7 @@ async function submit() {
     </h2>
     <p class="mt-1">{{ item.title }}</p>
     <AuthAlert :message="localError || error" />
+    <PlannerJournalNotice :access="journalAccess" />
     <p v-if="pending" role="status" class="mt-2 text-sm">Спершу повторіть непідтверджену дію в списку Planner. Діалог можна закрити.</p>
     <p v-else-if="admitted" class="mt-2 text-sm">Дію вже зареєстровано. Звірте її результат у списку Planner.</p>
     <p v-if="current" class="mt-2 text-sm">
@@ -118,7 +121,7 @@ async function submit() {
       </fieldset>
       <div class="flex flex-wrap gap-3">
         <button type="button" :disabled="busy" class="rounded border px-4 py-2" @click="emit('close')">Скасувати</button>
-        <button type="submit" :disabled="blocked || stale || (!removing && !validDay)"
+        <button type="submit" :disabled="blocked || journalAccess?.blocked || stale || (!removing && !validDay)"
           class="rounded px-4 py-2 text-white disabled:opacity-50" :class="removing ? 'bg-red-700' : 'bg-blue-700'">
           {{ removing ? 'Видалити запис' : 'Підтвердити виконання' }}
         </button>
