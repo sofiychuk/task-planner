@@ -1,3 +1,5 @@
+import { plannerText, requireStorableUnicode, unitLabelRules } from './planner-text.js'
+
 const SCALE = 10000n
 const MAX = 92233720368547758079999n
 const INVALID_AMOUNT = 'Введіть невід’ємне число з не більш ніж 4 знаками після коми.'
@@ -5,9 +7,7 @@ const INVALID_AMOUNT = 'Введіть невід’ємне число з не 
 // jsonb::text includes spaces after separators, unlike JSON.stringify.
 function jsonbString(value) {
   // PostgreSQL JSONB cannot store NUL or unpaired UTF-16 surrogate escapes.
-  if (/[\u0000\uD800-\uDFFF]/u.test(value)) {
-    throw new Error('Текст містить символ, який не можна зберегти. Виправте введення.')
-  }
+  requireStorableUnicode(value)
   return JSON.stringify(value)
 }
 
@@ -59,8 +59,7 @@ export function quantityBounds(mode, minimum, maximum) {
 }
 
 export function quantityConfig({ unit, step, mode, minimum, maximum }) {
-  const unitLabel = unit.trim()
-  if (!unitLabel || [...unitLabel].length > 120) throw new Error('Введіть назву одиниці (до 120 символів).')
+  const unitLabel = plannerText(unit, unitLabelRules)
   return {
     metric: 'count', unit_label: unitLabel, step: quantityDecimal(step, { positive: true }),
     ...quantityBounds(mode, minimum, maximum),

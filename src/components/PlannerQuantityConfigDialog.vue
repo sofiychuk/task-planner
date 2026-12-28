@@ -5,6 +5,7 @@ import PlannerJournalNotice from './PlannerJournalNotice.vue'
 import PlannerQuantityFields from './PlannerQuantityFields.vue'
 import PlannerQuantityReviewChoices from './PlannerQuantityReviewChoices.vue'
 import { displayQuantity, effectiveQuantityGoal, quantityBounds, quantityConfig, quantityGoalFields, quantityMerge, quantityResolvedAction } from '../lib/planner-quantity.js'
+import { plannerTextError, unitLabelRules } from '../lib/planner-text.js'
 
 const props = defineProps({
   item: { type: Object, required: true },
@@ -35,6 +36,9 @@ const rows = computed(() => props.item.metric === 'count'
 const metricLocked = computed(() => rows.value || props.item.has_dependencies)
 const unitControls = computed(() => !props.goalOnly && base.value.metric === 'count' && metric.value === 'count')
 const needsUnitChoice = computed(() => unitControls.value && !unitChange.value && fields.value.unit.trim() !== base.value.quantity_unit_label)
+const checkUnit = ref(false)
+const unitError = computed(() => !props.goalOnly && metric.value === 'count'
+  ? plannerTextError(fields.value.unit, unitLabelRules) : '')
 const admitted = ref(false)
 const markAdmitted = () => { admitted.value = true }
 const blocked = computed(() => props.disabled || props.busy || props.pending || admitted.value)
@@ -74,7 +78,9 @@ function draftPayload() {
 
 function review() {
   if (blocked.value) return
+  checkUnit.value = true
   localError.value = ''
+  if (unitError.value) return
   try {
     const target = props.item
     const merge = quantityMerge(props.goalOnly ? 'correct_goal' : 'configure', base.value, target, draftPayload())
@@ -86,7 +92,9 @@ function review() {
 
 async function submit() {
   if (blocked.value || props.journalAccess?.blocked || versionChanged.value || incomplete.value) return
+  checkUnit.value = true
   localError.value = ''
+  if (unitError.value) return
   let payload
   try {
     if (comparison.value) payload = comparison.value.merge.resolve(choices.value)
@@ -153,7 +161,7 @@ async function resetGoal() {
       <p v-else-if="unitControls && unitChange === 'rename'" class="text-sm text-amber-800">
         Старі записи збережуть свої назви; числа не конвертуються.
       </p>
-      <PlannerQuantityFields v-if="goalOnly || metric === 'count'" v-model="fields" :goal-only="goalOnly" :disabled="frozen" />
+      <PlannerQuantityFields v-if="goalOnly || metric === 'count'" v-model="fields" :goal-only="goalOnly" :disabled="frozen" :check-unit="checkUnit" />
       <template v-if="unitControls && unitChange !== 'replace' && item.occurrence">
         <p class="text-sm text-slate-600">Зміна налаштувань не переписує ціль цього плану автоматично.</p>
         <label class="flex gap-2">

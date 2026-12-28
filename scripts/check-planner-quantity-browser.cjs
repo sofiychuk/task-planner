@@ -7,7 +7,7 @@ const { resolve, basename } = require('node:path')
 
 async function run() {
   const { PLANNER_BROWSER_MODULE, PLANNER_CHROME, PLANNER_BUILD_DIR, PLANNER_BROWSER_QUANTITY,
-    PLANNER_ENGINE = 'chromium' } = process.env
+    PLANNER_ENGINE = 'chromium', PLANNER_D4_ONLY } = process.env
   if (!PLANNER_BROWSER_MODULE || (PLANNER_ENGINE === 'chromium' && !PLANNER_CHROME)
     || !PLANNER_BUILD_DIR || !['true', 'false'].includes(PLANNER_BROWSER_QUANTITY)) {
     throw new Error('Set PLANNER_BROWSER_MODULE, PLANNER_BUILD_DIR, PLANNER_BROWSER_QUANTITY, and PLANNER_CHROME for Chromium.')
@@ -34,10 +34,15 @@ async function run() {
     const page = await context.newPage()
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
+    const finishD4 = async () => {
+      await context.unrouteAll({ behavior: 'wait' })
+      assert.deepEqual(errors, [])
+      console.log(`PASS: ${PLANNER_ENGINE} D4 forms and native journal, Quantity ${PLANNER_BROWSER_QUANTITY}`)
+    }
     const account = '10000000-0000-4000-8000-000000000001'
     let day = '2026-12-08', item, entry, mode = 'detailed', revision = '1', missingHistory = false
     let rejectCreate = true, loseWrite, rejectExecution, archiveReads = 0, executionCommits = 0
-    let loseCreateResponse = false, createCommits = 0, rejectRequest
+    let loseCreateResponse = false, createCommits = 0, rejectRequest, rejectRename = false
     const calls = []
     const receipts = new Map()
     const archived = { id: 'archive', metric: 'count', title: 'Архівна книга', archived_at: '2026-12-01',
@@ -45,6 +50,7 @@ async function run() {
       occurrence: { id: 'archive-occurrence' }, snapshot_compatible: true, execution_count: '1', result_total: '1' }
     const legacy = { id: 'legacy', metric: 'binary', title: 'Legacy zero', planner_version: '1',
       occurrence: { id: 'legacy-occurrence' }, snapshot_compatible: true, execution: null, has_executions: true }
+    const binaryCopies = []
     const mutate = action => calls.filter(c => c.name === 'planner_mutate_v2' && c.body.p_action === action)
     const { dbName, authRow, fixtureSession, primeAuth } = require('./auth-browser-fixture.cjs')
     const setSession = (page, id) => page.evaluate(authRow, { dbName, value: fixtureSession(id) })
@@ -66,16 +72,24 @@ async function run() {
       const jwt = (await request.headerValue('authorization')).split('.')[1]
       assert.equal(JSON.parse(Buffer.from(jwt, 'base64url').toString()).sub, body.p_account, `${name}: account and JWT`)
       assert.equal(body.p_account, account)
-      if (name === 'planner_load') return json({ logical_day: day, items: [legacy], settings: {} })
+      if (name === 'planner_load') return json({ logical_day: day, items: [legacy, ...binaryCopies], settings: {} })
       if (name === 'planner_mutate') {
+        if (body.p_action === 'create') {
+          binaryCopies.push({ id: body.p_task_id, title: body.p_title, metric: 'binary', planner_version: '0',
+            occurrence: { id: body.p_task_id, planned_day: body.p_day }, snapshot_compatible: true })
+          return json('applied')
+        }
         assert.equal(body.p_task_id, legacy.id)
-        assert.equal(body.p_action, 'assign')
         assert.equal(body.p_version, legacy.planner_version)
-        legacy.occurrence.planned_day = body.p_day
+        if (body.p_action === 'rename') legacy.title = body.p_title
+        else {
+          assert.equal(body.p_action, 'assign')
+          legacy.occurrence.planned_day = body.p_day
+        }
         legacy.planner_version = String(BigInt(legacy.planner_version) + 1n)
         return json('applied')
       }
-      if (name === 'planner_load_v2') return json({ logical_day: day, items: [legacy, archived, ...(item ? [item] : [])],
+      if (name === 'planner_load_v2') return json({ logical_day: day, items: [legacy, archived, ...binaryCopies, ...(item ? [item] : [])],
         settings: { quantity_history_mode: mode, quantity_history_version: revision } })
       if (name === 'planner_quantity_history') {
         if (missingHistory) return json({ code: 'PGRST202', message: 'Not in schema cache' }, 404)
@@ -125,6 +139,9 @@ async function run() {
         item = { ...item, quantity_unit_label: p.unit_label, quantity_step: p.step, target_min: p.target_min,
           target_max: p.target_max, planner_version: nextVersion }
         if (body.p_action === 'configure_plan_goal') item.occurrence = { ...item.occurrence, goal_override: p.plan_goal }
+      } else if (body.p_action === 'rename') {
+        if (rejectRename) { rejectRename = false; return json('invalid') }
+        item = { ...item, title: p.title, planner_version: nextVersion }
       } else if (body.p_action === 'correct_goal') {
         item = { ...item, planner_version: nextVersion, occurrence: { ...item.occurrence, goal_override: p } }
       } else {
@@ -156,8 +173,76 @@ async function run() {
     assert.equal(legacy.occurrence.planned_day, day)
     await page.reload()
     await legacyCard.getByRole('button', { name: 'Перенести' }).waitFor()
+    const journalRows = () => page.evaluate(() => new Promise((resolve, reject) => {
+      const open = indexedDB.open('planner-command-journal')
+      open.onerror = () => reject(open.error)
+      open.onsuccess = () => {
+        const db = open.result
+        const tx = db.transaction('commands')
+        const rows = tx.objectStore('commands').getAll()
+        tx.oncomplete = () => { db.close(); resolve(rows.result) }
+        tx.onerror = () => { db.close(); reject(tx.error) }
+      }
+    }))
+    const journalBefore = await journalRows()
+    const beforeRename = calls.length
+    await legacyCard.getByRole('button', { name: 'Редагувати назву' }).click()
+    const rename = legacyCard.getByLabel('Назва завдання')
+    await rename.evaluate(input => {
+      input.value = 'До\uD800після'
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await rename.press('Enter')
+    await legacyCard.getByRole('alert').filter({ hasText: 'неприйнятний символ' }).waitFor()
+    assert.equal(await rename.evaluate(input => input.value.charCodeAt(2)), 0xD800)
+    assert.equal(calls.length, beforeRename, 'local Boolean rename must not even reload')
+    assert.deepEqual(await journalRows(), journalBefore)
+    const fullTitle = `${'📚'.repeat(127)}\n${'📚'.repeat(127)}`
+    assert.equal([...fullTitle].length, 255)
+    await rename.fill(fullTitle)
+    assert.equal(await rename.inputValue(), fullTitle)
+    await rename.press('Enter')
+    const renamedCard = page.getByRole('listitem').filter({ hasText: fullTitle })
+    await renamedCard.getByRole('button', { name: 'Редагувати назву' }).waitFor()
+    assert.equal(legacy.title, fullTitle)
+    const beforeDuplicate = calls.length
+    await renamedCard.getByRole('button', { name: 'Дублювати' }).click()
+    const duplicate = page.getByRole('dialog', { name: 'Нове завдання' })
+    const duplicateTitle = duplicate.getByLabel('Назва завдання')
+    const fullDuplicate = `${fullTitle} (копія)`
+    assert.equal([...fullDuplicate].length, 263)
+    assert.equal(await duplicateTitle.inputValue(), fullDuplicate)
+    assert.equal(await duplicateTitle.evaluate(field => field === document.activeElement), true)
+    await duplicate.getByRole('alert').filter({ hasText: /255/ }).waitFor()
+    const saveDuplicate = duplicate.getByRole('button', { name: 'Створити завдання', exact: true })
+    assert.ok(await saveDuplicate.isDisabled())
+    await duplicateTitle.press('Enter')
+    assert.equal(await duplicateTitle.inputValue(), fullDuplicate)
+    assert.ok(await saveDuplicate.isDisabled())
+    await page.keyboard.press('Escape')
+    await duplicate.waitFor({ state: 'hidden' })
+    assert.equal(calls.length, beforeDuplicate)
+    assert.equal(legacy.title, fullTitle)
+    assert.deepEqual(await journalRows(), journalBefore)
+    await renamedCard.getByRole('button', { name: 'Дублювати' }).click()
+    await duplicateTitle.fill('Скорочена')
+    await duplicateTitle.press('End')
+    await duplicateTitle.press('Shift+Enter')
+    await page.keyboard.insertText('копія')
+    assert.equal(await duplicateTitle.inputValue(), 'Скорочена\nкопія')
+    assert.ok(await saveDuplicate.isEnabled())
+    assert.equal(await duplicateTitle.evaluate(field => field.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', isComposing: true, bubbles: true, cancelable: true,
+    }))), true, 'Enter during IME composition is not a submit shortcut')
+    assert.equal(calls.length, beforeDuplicate)
+    await duplicateTitle.press('Enter')
+    await duplicate.waitFor({ state: 'hidden' })
+    assert.deepEqual(binaryCopies.map(copy => copy.title), ['Скорочена\nкопія'])
+    assert.equal(legacy.title, fullTitle)
+    const journalAfterCopy = await journalRows()
     if (PLANNER_BROWSER_QUANTITY === 'false') {
       assert.ok(calls.some(c => c.name === 'planner_load'))
+      if (PLANNER_D4_ONLY === 'true') return await finishD4()
       await page.goto(`${app}/settings`)
       await page.getByText('Кількісний облік ще недоступний.').waitFor()
       assert.ok(calls.every(c => !c.name.includes('quantity') && !c.name.endsWith('_v2')))
@@ -174,17 +259,29 @@ async function run() {
       await page.getByRole('button', { name: '+ Створити завдання', exact: true }).click()
       const create = page.getByRole('dialog', { name: 'Нове завдання' })
       const title = create.getByLabel('Назва завдання')
-      await title.fill('ж'.repeat(8192))
+      const tooLong = '📚'.repeat(256)
+      const beforeCreate = calls.length
+      await title.fill(tooLong)
       await create.getByText('Розширені налаштування', { exact: true }).click()
       await create.getByText('Кількість', { exact: true }).click()
-      await create.getByLabel('Одиниця вимірювання').fill('кг')
+      const unit = create.getByLabel('Одиниця вимірювання')
+      await unit.fill('📚'.repeat(121))
       await create.getByLabel('Крок кнопок').fill('2,5')
       await create.getByLabel('Тип цілі').selectOption('max')
       await create.getByRole('textbox', { name: 'Максимум', exact: true }).fill('10')
       await create.getByRole('button', { name: 'Створити завдання', exact: true }).click()
-      await create.getByText(/Запит завеликий/).waitFor()
-      assert.equal(mutate('create').length, 0)
+      await create.getByRole('alert').filter({ hasText: /255/ }).waitFor()
+      assert.equal(await title.inputValue(), tooLong)
       await title.fill('До виправлення')
+      await create.getByRole('button', { name: 'Створити завдання', exact: true }).click()
+      await create.getByRole('alert').filter({ hasText: /120/ }).waitFor()
+      assert.equal(await unit.inputValue(), '📚'.repeat(121))
+      assert.equal(calls.length, beforeCreate)
+      assert.deepEqual(await journalRows(), journalAfterCopy)
+      assert.equal(mutate('create').length, 0)
+      const multilineUnit = `${'📚'.repeat(60)}\n${'📚'.repeat(59)}`
+      await unit.fill(multilineUnit)
+      assert.equal(await unit.inputValue(), multilineUnit)
       await create.getByRole('button', { name: 'Створити завдання', exact: true }).click()
       await create.getByText(/Сервер відхилив чернетку/).waitFor()
       await create.getByRole('button', { name: 'Відкрити чернетку цієї спроби' }).click()
@@ -211,10 +308,37 @@ async function run() {
       await create.waitFor({ state: 'hidden' })
       const createWrites = mutate('create').map(c => c.body)
       assert.equal(createWrites.length, 5)
+      assert.equal(createWrites[1].p_payload.unit_label, multilineUnit)
       assert.notEqual(createWrites[0].p_task_id, createWrites[1].p_task_id)
       for (const exactReplay of createWrites.slice(2)) assert.deepEqual(exactReplay, createWrites[1])
       assert.equal(createCommits, 1)
       const card = page.getByRole('listitem').filter({ hasText: 'Після виправлення' })
+      rejectRename = true
+      await card.getByRole('button', { name: 'Редагувати назву' }).click()
+      await card.getByLabel('Назва завдання').fill('Назва для звірки')
+      await card.getByRole('button', { name: 'Зберегти назву' }).click()
+      await page.getByRole('button', { name: 'Виправити збережену дію' }).click()
+      const renameReview = page.getByRole('dialog', { name: 'Виправити збережену дію' })
+      await renameReview.waitFor() // The explicit open reloads before showing the review.
+      const reviewedTitle = renameReview.getByLabel('Назва завдання')
+      const beforeReview = await journalRows()
+      const beforeReviewCalls = calls.length
+      await reviewedTitle.fill(tooLong)
+      await renameReview.getByRole('alert').filter({ hasText: /255/ }).waitFor()
+      const confirmRename = renameReview.getByRole('button', { name: 'Підтвердити виправлення' })
+      assert.ok(await confirmRename.isDisabled())
+      assert.equal(await reviewedTitle.inputValue(), tooLong)
+      assert.equal(calls.length, beforeReviewCalls)
+      assert.deepEqual(await journalRows(), beforeReview)
+      const multilineRename = 'Після\nвиправлення'
+      await reviewedTitle.fill(multilineRename)
+      assert.equal(await reviewedTitle.inputValue(), multilineRename)
+      await reviewedTitle.press('Enter')
+      await renameReview.waitFor({ state: 'hidden' })
+      const renames = mutate('rename').map(call => call.body)
+      assert.equal(renames.length, 2)
+      assert.notEqual(renames[0].p_request_id, renames[1].p_request_id)
+      assert.equal(renames[1].p_payload.title, multilineRename)
       await card.getByRole('button', { name: 'Налаштувати вимірювання' }).click()
       const configure = page.getByRole('dialog', { name: 'Налаштувати вимірювання' })
       const stepInput = configure.getByLabel('Крок кнопок')
@@ -228,13 +352,24 @@ async function run() {
       assert.equal(await stepInput.inputValue(), '2,5')
       await configure.getByLabel('Дія з одиницею').selectOption('replace')
       assert.equal(await configure.getByLabel('Тип цілі').inputValue(), '')
-      await configure.getByLabel('Одиниця вимірювання').fill('л')
+      const configUnit = configure.getByLabel('Одиниця вимірювання')
+      await configUnit.fill('л')
       await configure.getByRole('button', { name: 'Зберегти', exact: true }).click()
       assert.equal(mutate('configure').length, 0)
       await configure.getByLabel('Тип цілі').selectOption('none')
+      const beforeConfig = await journalRows()
+      const configCalls = calls.length
+      await configUnit.fill('📚'.repeat(121))
       await configure.getByRole('button', { name: 'Зберегти', exact: true }).click()
+      await configure.getByRole('alert').filter({ hasText: /120/ }).waitFor()
+      assert.equal(await configUnit.inputValue(), '📚'.repeat(121))
+      assert.equal(calls.length, configCalls)
+      assert.deepEqual(await journalRows(), beforeConfig)
+      await configUnit.fill('л')
+      await configUnit.press('Enter')
       await configure.waitFor({ state: 'hidden' })
       assert.equal(item.quantity_step, '1')
+      if (PLANNER_D4_ONLY === 'true') return await finishD4()
       const execute = page.getByRole('dialog', { name: 'Додати виконання' })
       await card.getByRole('button', { name: 'Додати виконання' }).click()
       await execute.getByRole('button', { name: 'Збільшити результат' }).click()

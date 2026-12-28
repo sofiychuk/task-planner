@@ -7,7 +7,7 @@ const { dbName, authRow, primeAuth } = require('./auth-browser-fixture.cjs')
 
 async function run() {
   const { PLANNER_BROWSER_MODULE, PLANNER_CHROME, PLANNER_BUILD_DIR, PLANNER_OTHER_BUILD_DIR, PLANNER_BROWSER_QUANTITY,
-    PLANNER_ENGINE = 'chromium' } = process.env
+    PLANNER_ENGINE = 'chromium', PLANNER_D4_ONLY } = process.env
   assert.ok(PLANNER_BROWSER_MODULE && PLANNER_BUILD_DIR && ['true', 'false'].includes(PLANNER_BROWSER_QUANTITY))
   const quantity = PLANNER_BROWSER_QUANTITY === 'true'
   const engine = require(resolve(PLANNER_BROWSER_MODULE))[PLANNER_ENGINE]
@@ -133,7 +133,7 @@ async function run() {
       }
       item.planner_version = String(Number(item.planner_version) + 1)
       if (body.p_action === 'correct_execution') {
-        assert.deepEqual(p, { execution_id: 'b-f', change_kind: 'amount', amount: '0', reason: 'Помилкова позначка' })
+        assert.deepEqual(p, { execution_id: 'b-f', change_kind: 'amount', amount: '0', reason: 'Помилкова\nпозначка' })
         binary.effective_result = false
         binary.result_corrected = true
         fact = { ...fact, result_amount: '0', corrected: true, corrections: [{ sequence: '1', change_kind: 'amount',
@@ -169,7 +169,18 @@ async function run() {
     await staleCorrection.getByLabel('Пояснення').fill('Зберегти введення без нового RPC')
     const correction = page.getByRole('dialog', { name: 'Історична корекція' })
     await correction.getByLabel('Новий результат').selectOption('0')
-    await correction.getByLabel('Пояснення').fill('Помилкова позначка')
+    const tooLongReason = '📚'.repeat(2001)
+    await correction.getByLabel('Пояснення').fill(tooLongReason)
+    await correction.getByRole('button', { name: 'Зберегти корекцію' }).click()
+    await correction.getByRole('alert').filter({ hasText: /2000/ }).waitFor()
+    assert.equal(await correction.getByLabel('Пояснення').inputValue(), tooLongReason)
+    assert.equal(writes.length, 0)
+    const explanation = correction.getByLabel('Пояснення')
+    await explanation.fill('Помилкова')
+    await explanation.press('End')
+    await explanation.press('Enter')
+    await page.keyboard.insertText('позначка')
+    assert.equal(await explanation.inputValue(), 'Помилкова\nпозначка')
     await correction.getByRole('button', { name: 'Зберегти корекцію' }).click()
     await correction.waitFor({ state: 'hidden' })
     await staleCorrection.getByRole('button', { name: 'Зберегти корекцію' }).click()
@@ -181,7 +192,13 @@ async function run() {
     await b.getByText('Не виконано · Скориговано', { exact: true }).waitFor()
     assert.ok(await b.getByRole('checkbox').isChecked())
     await b.getByText('Історія корекцій', { exact: true }).click()
-    await b.getByText(/Помилкова позначка/).waitFor()
+    await b.getByText(/Помилкова\s+позначка/).waitFor()
+    if (PLANNER_D4_ONLY === 'true') {
+      await context.unrouteAll({ behavior: 'wait' })
+      assert.deepEqual(errors, [])
+      console.log(`PASS: ${PLANNER_ENGINE} D4 multiline correction reason, Quantity=${quantity}`)
+      return
+    }
     if (quantity) {
       const q = page.getByRole('listitem').filter({ hasText: 'Quantity життєвий цикл' })
       await q.getByRole('button', { name: 'Завершити завдання' }).click()
@@ -488,6 +505,8 @@ async function run() {
       await page.reload()
       await page.getByRole('button', { name: '+ Створити завдання', exact: true }).waitFor()
     }
+    // Let outstanding fixture routes finish before closing their browser.
+    await context.unrouteAll({ behavior: 'wait' })
     assert.deepEqual(errors, [])
     console.log(`PASS: lifecycle ${PLANNER_ENGINE}, Quantity=${quantity}, ${writes.length} v2 and ${booleanWrites.length} v1 mutation requests`)
   } finally {

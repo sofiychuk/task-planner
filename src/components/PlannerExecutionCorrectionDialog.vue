@@ -4,6 +4,8 @@ import AuthAlert from './auth/AuthAlert.vue'
 import PlannerJournalNotice from './PlannerJournalNotice.vue'
 import { formatCalendarDay, isCalendarDay } from '../lib/planner.js'
 import { displayQuantity, quantityDecimal } from '../lib/planner-quantity.js'
+import { correctionReasonRules, plannerText, plannerTextError } from '../lib/planner-text.js'
+import { plannerTextView } from '../lib/planner-text-input.js'
 
 const props = defineProps({
   item: { type: Object, required: true },
@@ -23,6 +25,9 @@ const kind = ref('amount')
 const amount = ref(displayQuantity(props.entry.result_amount))
 const day = ref(props.entry.logical_day)
 const reason = ref('')
+const reasonView = plannerTextView(() => reason.value, value => { reason.value = value })
+const checkReason = ref(false)
+const reasonError = computed(() => checkReason.value ? plannerTextError(reason.value, correctionReasonRules) : '')
 const error = ref('')
 const admitted = ref(false)
 const journalStale = ref(false)
@@ -32,9 +37,10 @@ onMounted(() => dialog.value.showModal())
 async function submit() {
   if (props.busy || props.disabled || props.journalAccess?.blocked || admitted.value || stale.value) return
   error.value = ''
+  checkReason.value = true
+  if (reasonError.value) return
   try {
-    const text = reason.value.trim()
-    if (!text) throw new Error('Поясніть причину корекції.')
+    const text = plannerText(reason.value, correctionReasonRules)
     const payload = { execution_id: executionId, change_kind: kind.value, reason: text }
     if (kind.value === 'amount') payload.amount = quantityDecimal(amount.value)
     if (kind.value === 'date') {
@@ -75,7 +81,9 @@ async function submit() {
           <input v-model="day" type="date" required :max="today" class="block rounded border p-2" />
         </label>
         <label class="block">Пояснення
-          <textarea v-model="reason" required maxlength="2000" class="block w-full rounded border p-2" />
+          <textarea v-model="reasonView" aria-required="true" :aria-invalid="Boolean(reasonError)"
+            :aria-describedby="reasonError ? 'correction-reason-error' : undefined" class="block w-full rounded border p-2" />
+          <span v-if="reasonError" id="correction-reason-error" role="alert" class="block text-sm text-red-700">{{ reasonError }}</span>
         </label>
       </fieldset>
       <div class="flex gap-3">

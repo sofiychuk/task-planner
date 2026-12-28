@@ -1,6 +1,8 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { formatCalendarDay, isCalendarDay, planLocked } from '../lib/planner.js'
+import { plannerTextError, taskTitleRules } from '../lib/planner-text.js'
+import { plannerTextView, submitPlannerTextOnEnter } from '../lib/planner-text-input.js'
 import PlannerTaskDate from './PlannerTaskDate.vue'
 import PlannerQuantityPanel from './PlannerQuantityPanel.vue'
 import PlannerBooleanHistory from './PlannerBooleanHistory.vue'
@@ -17,6 +19,9 @@ const props = defineProps({
 const emit = defineEmits(['toggle', 'repair', 'archive', 'restore', 'duplicate', 'delete', 'configure', 'correct-goal'])
 const editing = ref(null)
 const title = ref('')
+const titleView = plannerTextView(() => title.value, value => { title.value = value })
+const checkTitle = ref(false)
+const titleError = computed(() => checkTitle.value ? plannerTextError(title.value, taskTitleRules) : '')
 const locked = computed(() => planLocked(props.item))
 const completed = computed(() => locked.value || Boolean(props.item.execution))
 const mayDelete = computed(() => !locked.value && !props.item.protected_history)
@@ -24,10 +29,13 @@ const mayDelete = computed(() => !locked.value && !props.item.protected_history)
 function startRename() {
   editing.value = props.item
   title.value = props.item.title
+  checkTitle.value = false
 }
 
 async function saveTitle() {
-  if (!props.disabled && !locked.value && title.value.trim() && await props.rename(editing.value, title.value)) editing.value = null
+  if (props.disabled || locked.value) return
+  checkTitle.value = true
+  if (!titleError.value && await props.rename(editing.value, title.value)) editing.value = null
 }
 
 function toggle(event) {
@@ -80,9 +88,13 @@ function toggle(event) {
 
       <form v-if="editing" class="space-y-2" @submit.prevent="saveTitle">
         <label :for="`rename-${item.id}`" class="block text-sm">Назва завдання</label>
-        <input :id="`rename-${item.id}`" v-model="title" required :disabled="disabled || locked" class="w-full rounded border border-slate-300 px-3 py-2" />
+        <textarea :id="`rename-${item.id}`" v-model="titleView" rows="1" aria-required="true" :aria-invalid="Boolean(titleError)"
+          :aria-describedby="titleError ? `rename-error-${item.id}` : undefined"
+          :disabled="disabled || locked" class="block w-full resize-none rounded border border-slate-300 px-3 py-2"
+          @keydown.enter.exact="submitPlannerTextOnEnter" />
+        <p v-if="titleError" :id="`rename-error-${item.id}`" role="alert" class="text-sm text-red-700">{{ titleError }}</p>
         <div class="flex gap-4">
-          <button type="submit" class="text-blue-700 underline disabled:opacity-50" :disabled="disabled || locked || !title.trim()">Зберегти назву</button>
+          <button type="submit" class="text-blue-700 underline disabled:opacity-50" :disabled="disabled || locked">Зберегти назву</button>
           <button type="button" class="text-slate-600 underline" :disabled="disabled" @click="editing = null">Скасувати</button>
         </div>
       </form>

@@ -1,3 +1,5 @@
+import { plannerText, taskTitleRules } from './planner-text.js'
+
 export function isCalendarDay(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || Number(value.slice(0, 4)) < 1) return false
   const date = new Date(`${value}T00:00:00Z`)
@@ -117,9 +119,7 @@ export function createPlannerRepository(client, userId, { quantity = false } = {
   }
 
   function titleFields(title) {
-    const text = title.trim()
-    if (!text) throw new Error('Введіть назву завдання.')
-    return { p_title: text }
+    return { p_title: plannerText(title, taskTitleRules) }
   }
 
   return {

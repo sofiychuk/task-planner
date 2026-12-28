@@ -7,6 +7,8 @@ import PlannerQuantityFields from './PlannerQuantityFields.vue'
 import PlannerJournalNotice from './PlannerJournalNotice.vue'
 import { createDraftFingerprint, formatCalendarDay } from '../lib/planner.js'
 import { displayQuantity, quantityConfig, quantityGoalFields } from '../lib/planner-quantity.js'
+import { plannerTextError, taskTitleRules, unitLabelRules } from '../lib/planner-text.js'
+import { plannerTextView, submitPlannerTextOnEnter } from '../lib/planner-text-input.js'
 
 const props = defineProps({
   accountId: String,
@@ -49,7 +51,9 @@ const executionType = ref('binary')
 const minimum = ref('')
 const maximum = ref('')
 const attempted = ref(false)
+const checkTitle = ref(false)
 const title = ref('')
+const titleView = plannerTextView(() => title.value, value => { title.value = value })
 const binding = ref(null)
 const interrupted = ref(false)
 const ownAdmission = ref(null)
@@ -65,6 +69,8 @@ const recovery = computed(() => binding.value?.mode === 'recover')
 const correction = computed(() => binding.value?.mode === 'correct')
 const savedForm = computed(() => Boolean(binding.value?.id))
 const lockedDraft = computed(() => savedForm.value && !correction.value)
+const titleError = computed(() => checkTitle.value && binding.value?.mode !== 'retry'
+  ? plannerTextError(title.value, taskTitleRules) : '')
 const needsChoice = computed(() => draftMoved.value || interrupted.value || Boolean(ownAdmission.value))
 const canOpenOwnAdmission = computed(() => Boolean(ownAdmission.value)
   && ownAdmission.value.accountId === props.accountId && matchesDraft(ownAdmission.value, props.pending))
@@ -100,6 +106,7 @@ function bindDraft(draft, initialDraft = null) {
   title.value = draft?.title ?? initialDraft?.title ?? ''
   day.value = draft?.day ?? initialDraft?.day ?? ''
   attempted.value = false
+  checkTitle.value = Boolean(initialDraft) || draftMode(draft) === 'recover'
   interrupted.value = false
   ownAdmission.value = null
   binding.value = {
@@ -151,7 +158,10 @@ async function submit() {
   const bound = binding.value
   if (!bound || blocked.value || needsChoice.value) return
   attempted.value = true
+  checkTitle.value = true
   quantityError.value = ''
+  if (titleError.value || (executionType.value === 'quantity' && (!lockedDraft.value || recovery.value)
+    && plannerTextError(quantityFields.value.unit, unitLabelRules))) return
   let quantity
   if (executionType.value === 'quantity' && !lockedDraft.value) {
     try { quantity = quantityConfig(quantityFields.value) } catch (cause) { quantityError.value = cause.message; return }
@@ -340,11 +350,14 @@ async function copyConflict(event) {
         </p>
         <div>
           <label for="task-title" class="mb-3 block text-sm font-medium text-slate-600">Назва завдання</label>
-          <input
-            id="task-title" v-model="title" type="text" autocomplete="off" placeholder="Що потрібно зробити?"
-            required :readonly="busy || lockedDraft" autofocus
-            class="block min-h-[60px] w-full rounded-[10px] border border-slate-200 px-4 placeholder:text-slate-500"
+          <textarea
+            id="task-title" v-model="titleView" rows="2" autocomplete="off" placeholder="Що потрібно зробити?"
+            aria-required="true" :aria-invalid="Boolean(titleError)" :aria-describedby="titleError ? 'task-title-error' : undefined"
+            :readonly="busy || lockedDraft" autofocus
+            class="block min-h-[60px] w-full resize-none rounded-[10px] border border-slate-200 px-4 py-2 leading-5 placeholder:text-slate-500"
+            @keydown.enter.exact="submitPlannerTextOnEnter"
           />
+          <p v-if="titleError" id="task-title-error" role="alert" class="mt-1 text-sm text-red-700">{{ titleError }}</p>
         </div>
         <div>
           <p class="mb-3 text-sm font-medium text-slate-600">Дата</p>
@@ -391,7 +404,7 @@ async function copyConflict(event) {
               </div>
             </fieldset>
             <PlannerQuantityFields v-if="executionType === 'quantity' && (quantityAvailable || savedForm)"
-              v-model="quantityFields" :disabled="busy || lockedDraft" />
+              v-model="quantityFields" :disabled="busy || lockedDraft" :check-unit="attempted && (!lockedDraft || recovery)" />
             <fieldset v-else-if="executionType !== 'binary'" class="grid grid-cols-2 gap-3 sm:gap-4" :disabled="busy || savedForm">
               <div class="min-w-0">
                 <label for="task-minimum" class="mb-1 block text-sm font-medium text-slate-600">Мінімум</label>
@@ -440,7 +453,7 @@ async function copyConflict(event) {
         <button
           ref="submitButton" type="submit"
           class="min-h-[58px] w-full rounded-[10px] bg-slate-600 px-4 py-3 font-semibold text-white enabled:hover:bg-slate-700 disabled:opacity-50"
-            :disabled="blocked || needsChoice"
+            :disabled="blocked || needsChoice || Boolean(titleError)"
         >{{ recovery ? 'Зберегти як нове завдання' : correction ? 'Зберегти виправлену чернетку' : savedForm ? 'Повторити створення' : 'Створити завдання' }}</button>
         <div v-if="savedForm && !needsChoice" class="flex flex-wrap gap-3">
           <button type="button" class="text-blue-700 underline disabled:opacity-50" :disabled="busy" @click="managePending('postpone')">Відкласти чернетку</button>

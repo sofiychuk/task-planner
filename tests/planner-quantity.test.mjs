@@ -7,6 +7,8 @@ import { usePlanner } from '../src/composables/usePlanner.js'
 import { createCommandJournal, indexedCommandStore } from '../src/lib/command-journal.js'
 import { createPlannerTransport, isPlannerNotSent } from '../src/lib/planner-transport.js'
 import { completionChoices, createDraftFingerprint, createPlannerRepository, duplicateTaskDraft, isCalendarDay, quantityHttpRejection } from '../src/lib/planner.js'
+import * as plannerText from '../src/lib/planner-text.js'
+import { plannerTextView } from '../src/lib/planner-text-input.js'
 import { staleActionBlock } from '../src/lib/planner-quantity-journal.js'
 import * as quantity from '../src/lib/planner-quantity.js'
 import { deferred, flush as flushVue, mountSfc } from './auth-test-utils.mjs'
@@ -252,6 +254,7 @@ function fixture() {
         return { data: `choose_day:${logicalDay}` }
       }
       old.planner_version = String(BigInt(version) + 1n)
+      if (action === 'rename') old.title = payload.title
       if (action === 'add_execution') {
         assert.ok(!executions.has(payload.execution_id), 'execution IDs cannot be reused')
         executions.set(payload.execution_id, { taskId: id, ...payload })
@@ -347,6 +350,13 @@ test('D1: old RPC keeps the attempt blocked; after a fresh proof only reviewed i
   assert.equal(await b.state.changeQuantity('rename', fresh, reviewed.payload, reviewed.id,
     undefined, undefined, { ...reviewed, accountId: 'B' }), false)
   assert.equal(mutations().length, before)
+  const journalBefore = await b.journal.snapshot('A')
+  const callCount = db.calls.length
+  assert.equal(await b.state.changeQuantity('rename', fresh, { title: '📚'.repeat(256) }, reviewed.id,
+    undefined, undefined, reviewed), false)
+  assert.match(b.state.error.value, /255/)
+  assert.equal(db.calls.length, callCount)
+  assert.deepEqual(await b.journal.snapshot('A'), journalBefore)
   assert.equal(await b.state.changeQuantity('rename', fresh, reviewed.payload, reviewed.id, undefined, undefined, reviewed), true)
   assert.equal(mutations().length, before + 1)
   const sent = mutations().at(-1).args
@@ -732,7 +742,7 @@ for (const { action, metric = 'count', fact, reason: expected } of [
     }
     let mount
     const dialog = await mountSfc('../src/components/PlannerQuantityAttemptDialog.vue', {}, ['dialog', 'submit', 'blocked', 'stopReason'], {
-      ...quantity, isCalendarDay, staleActionBlock, defineProps: () => props, defineEmits: () => () => {},
+      ...quantity, ...plannerText, plannerTextView, isCalendarDay, staleActionBlock, defineProps: () => props, defineEmits: () => () => {},
       onMounted: callback => { mount = callback },
     })
     t.after(dialog.unmount)
@@ -773,7 +783,7 @@ for (const rejection of ['choose_day', 'invalid']) {
     const props = reactive({ command: saved, item: after.state.items.value[0], today: past,
       confirm: (id, action, item, payload) => after.state.changeQuantity(action, item, payload, id) })
     const dialog = await mountSfc('../src/components/PlannerQuantityAttemptDialog.vue', {}, ['amount', 'day', 'submit', 'blocked'], {
-      ...quantity, isCalendarDay, defineProps: () => props, defineEmits: () => () => {}, onMounted: () => {},
+      ...quantity, ...plannerText, plannerTextView, isCalendarDay, defineProps: () => props, defineEmits: () => () => {}, onMounted: () => {},
     })
     t.after(dialog.unmount)
     assert.equal(dialog.state.amount.value, '3,5')
@@ -864,7 +874,7 @@ test('Planner reflects a live PGRST202 and explicit reload restores v2 without d
   assert.equal(db.rows.size, 2)
 })
 
-test('UTF-8 payload preflight precedes storage; only a definitively rejected create is editable', async () => {
+test('UTF-8 payload limits are independent of title length; only a definitively rejected create is editable', async () => {
   const db = fixture()
   const ctx = await page(db)
   const creates = () => db.calls.filter(call => call.args.p_action === 'create')
@@ -875,10 +885,13 @@ test('UTF-8 payload preflight precedes storage; only a definitively rejected cre
   const bare = { a: 'ж'.repeat(8187) + 'x' }
   assert.doesNotThrow(() => quantity.checkQuantityPayload(bare)) // 16,384 bytes including the separator space
   assert.throws(() => quantity.checkQuantityPayload({ a: bare.a + 'x' }), /завеликий/)
-  ctx.state.title.value = 'ж'.repeat(8192)
-  assert.equal(await ctx.state.create(past, config), false)
-  assert.equal(creates().length, 0)
-  assert.equal(ctx.storage.length, 0)
+  ctx.state.title.value = 'Книга'
+  const journalBefore = await ctx.journal.snapshot('A')
+  const callsBefore = db.calls.length
+  assert.equal(await ctx.state.create(past, { ...config, padding: 'ж'.repeat(8192) }), false)
+  assert.match(ctx.state.error.value, /завеликий/)
+  assert.equal(db.calls.length, callsBefore)
+  assert.deepEqual(await ctx.journal.snapshot('A'), journalBefore)
   ctx.state.title.value = 'До виправлення'
   db.reject('create')
   assert.equal(await ctx.state.create(past, config), false)
@@ -906,16 +919,81 @@ test('Unicode preflight rejects PostgreSQL-incompatible strings but accepts emoj
   const db = fixture()
   const ctx = await page(db)
   t.after(ctx.stop)
+  const before = await ctx.journal.snapshot('A')
+  const callCount = db.calls.length
   for (const char of ['\u0000', '\ud800', '\udc00']) {
     ctx.state.title.value = `A${char}B`
     assert.equal(await ctx.state.create(past, config), false)
     assert.match(ctx.state.error.value, /символ/)
-    assert.equal(ctx.storage.length, 0)
-    assert.equal(db.calls.some(c => c.args.p_action === 'create'), false)
+    assert.equal(ctx.state.title.value, `A${char}B`)
     assert.throws(() => quantity.checkQuantityPayload({ [char]: 'valid' }), /символ/)
   }
   ctx.state.title.value = '📚'
+  assert.equal(await ctx.state.create(past, { ...config, unit_label: '📚'.repeat(121) }), false)
+  assert.match(ctx.state.error.value, /одиниці.*120/)
+  assert.equal(db.calls.length, callCount)
+  assert.deepEqual(await ctx.journal.snapshot('A'), before)
   assert.equal(await ctx.state.create(past, config), true)
+  const [item] = ctx.state.items.value
+  const after = await ctx.journal.snapshot('A')
+  const afterCalls = db.calls.length
+  assert.equal(await ctx.state.rename(item, 'x\0y'), false)
+  assert.equal(await ctx.state.correctExecution(item, { reason: '📚'.repeat(2001) }), false)
+  assert.match(ctx.state.error.value, /Причина.*2000/)
+  assert.equal(db.calls.length, afterCalls)
+  assert.deepEqual(await ctx.journal.snapshot('A'), after)
+  assert.equal(await ctx.state.rename(item, '  日本語 📚  '), true)
+  assert.equal(db.rows.get(item.id).title, '日本語 📚')
+  const nextPlan = { ...config, unit_label: '  Сторінки 📚  ', plan_goal: { target_min: '1', target_max: null } }
+  assert.equal(await ctx.state.configureMetric(ctx.state.items.value[0], reactive(nextPlan)), true)
+  assert.deepEqual(db.calls.find(c => c.args.p_action === 'configure_plan_goal').args.p_payload,
+    { ...nextPlan, unit_label: 'Сторінки 📚' })
+})
+
+test('D4: imported Quantity titles repeat unchanged, even if the new-command validator would refuse them', async t => {
+  for (const title of ['📚'.repeat(256), 'Старий\0 запис\uDC00']) {
+    const db = fixture(), storage = memoryStorage()
+    const id = crypto.randomUUID()
+    const legacy = { id, protocol: 2, title, day: past, quantity: config }
+    storage.setItem(`planner:quantity-create:A:${id}`, JSON.stringify(legacy))
+    const ctx = await page(db, storage)
+    t.after(ctx.stop)
+    const [original] = await ctx.journal.list('A')
+    assert.deepEqual(original.command.payload, { ...config, title, day: past })
+    if (title.includes('\0')) db.lose('create', false)
+    assert.equal(await ctx.state.create(), !title.includes('\0'))
+    const sent = db.calls.find(c => c.args.p_action === 'create').args
+    assert.equal(sent.p_request_id, id)
+    assert.equal(sent.p_task_id, id)
+    assert.deepEqual(sent.p_payload, original.command.payload)
+    if (title.includes('\0')) {
+      const [preserved] = await ctx.journal.list('A')
+      assert.deepEqual(preserved.command, original.command)
+      assert.equal(ctx.state.pending.value.rejected, undefined)
+    }
+  }
+})
+
+test('D4: creating anew from a consumed Quantity command validates before admission', async t => {
+  const db = fixture(), storage = memoryStorage()
+  const id = crypto.randomUUID(), title = '📚'.repeat(256)
+  const key = `planner:quantity-create:A:${id}`
+  const raw = JSON.stringify({ id, protocol: 2, title, day: past, quantity: config })
+  storage.setItem(key, raw)
+  const ctx = await page(db, storage)
+  t.after(ctx.stop)
+  db.reject('create', 'creation_consumed')
+  assert.equal(await ctx.state.create(), false)
+  assert.equal(ctx.state.draftNeedsRecovery.value, true)
+  const before = await ctx.journal.snapshot('A')
+  const callCount = db.calls.length
+  assert.equal(await ctx.state.recoverDraft(), false)
+  assert.match(ctx.state.error.value, /255/)
+  assert.equal(ctx.state.pending.value.id, id)
+  assert.equal(ctx.state.pending.value.title, title)
+  assert.equal(db.calls.length, callCount)
+  assert.deepEqual(await ctx.journal.snapshot('A'), before)
+  assert.equal(storage.getItem(key), raw)
 })
 
 test('Only known JSON-body/Unicode rejections are definite; status and exceptions alone are not', async () => {
@@ -1151,7 +1229,7 @@ test('Quantity configuration review preserves independent changes and requires c
   const dialog = await mountSfc('../src/components/PlannerQuantityConfigDialog.vue', {}, [
     'fields', 'review', 'submit', 'choices', 'comparison', 'localError', 'unitChange',
   ], {
-    ...quantity, defineProps: () => props, defineEmits: () => () => {}, onMounted: () => {},
+    ...quantity, ...plannerText, defineProps: () => props, defineEmits: () => () => {}, onMounted: () => {},
   })
   t.after(dialog.unmount)
   dialog.state.fields.value.maximum = '4'
@@ -1184,7 +1262,7 @@ test('Replacing a unit in the configuration dialog clears old bounds and forces 
   const dialog = await mountSfc('../src/components/PlannerQuantityConfigDialog.vue', {}, [
     'fields', 'unitChange', 'submit', 'applyGoal',
   ], {
-    ...quantity, defineProps: () => props, defineEmits: () => () => {}, onMounted: () => {},
+    ...quantity, ...plannerText, defineProps: () => props, defineEmits: () => () => {}, onMounted: () => {},
   })
   t.after(dialog.unmount)
   dialog.state.fields.value.unit = 'л'
@@ -1221,7 +1299,7 @@ test('Template bounds and occurrence intent merge independently and occurrence-o
   const writes = []
   const props = reactive({ item: original, save: (...args) => { writes.push(args); return true } })
   const dialog = await mountSfc('../src/components/PlannerQuantityConfigDialog.vue', {}, ['applyGoal', 'review', 'submit'], {
-    ...quantity, defineProps: () => props, defineEmits: () => () => {}, onMounted: () => {},
+    ...quantity, ...plannerText, defineProps: () => props, defineEmits: () => () => {}, onMounted: () => {},
   })
   t.after(dialog.unmount)
   dialog.state.applyGoal.value = true

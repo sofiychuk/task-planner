@@ -2,6 +2,7 @@ import { computed, onScopeDispose, ref, toRaw, watch } from 'vue'
 import { completionChoices, createDraftFingerprint, createPlannerRepository, isCalendarDay, plannerWriteMessage } from '../lib/planner.js'
 import { isPlannerNotSent } from '../lib/planner-transport.js'
 import { checkQuantityPayload, quantityDecimal } from '../lib/planner-quantity.js'
+import { correctionReasonRules, plannerText, taskTitleRules, unitLabelRules } from '../lib/planner-text.js'
 import { plannerQuantityEnabled } from '../lib/planner-features.js'
 import { acquirePlannerJournal, isCommandJournalConflict, isCommandJournalUnavailable, isStaleJournalCorrection } from '../lib/command-journal.js'
 import { booleanCreateEntry, booleanCreateGroup, booleanCreateOutcome, isBooleanCreate, readLegacyBoolean } from '../lib/planner-boolean-journal.js'
@@ -535,9 +536,8 @@ export function usePlanner({ auth, client, createTransport, storage, enableQuant
       const mode = recover ? 'recover' : draft?.rejected ? 'correct' : draft ? 'retry' : 'new'
       let entry
       if (mode !== 'retry') {
-        const text = (recover ? draft.title : expected?.title ?? draft?.title ?? title.value).trim()
+        const text = plannerText(recover ? draft.title : expected?.title ?? draft?.title ?? title.value, taskTitleRules)
         const selected = recover ? draft.day : day || null
-        if (!text) throw new Error('Введіть назву завдання.')
         if (selected && !isCalendarDay(selected)) throw new Error('Оберіть коректну дату.')
         if (mode === 'correct' && selected === draft.day) throw new Error('Оберіть іншу дату або залиште завдання без дати.')
         entry = booleanCreateEntry(crypto.randomUUID(), text, selected)
@@ -682,23 +682,24 @@ export function usePlanner({ auth, client, createTransport, storage, enableQuant
       const expectedVersion = journalRows.find(row => row.id === current?.id)?.journalVersion
       if ((expectedId ?? null) !== (current?.id ?? null) || (current && !quantityDraft(current))
         || !matchesCreateForm(form, current)) throw new Error(draftChanged)
-      const titleInput = form?.title ?? title.value
-      const quantity = recover ? current?.quantity : config
-      const text = recover ? current?.title : titleInput.trim()
-      const selected = recover ? current?.day : day || null
+      let entry
       if (recover || current?.rejected || !current) {
-        if (!text) throw new Error('Введіть назву завдання.')
+        const text = plannerText(recover ? current?.title : form?.title ?? title.value, taskTitleRules)
+        const selected = recover ? current?.day : day || null
+        const quantity = recover ? current?.quantity : config
         if (selected && !isCalendarDay(selected)) throw new Error('Оберіть коректну дату.')
         if (!quantity) throw new Error('Виправте налаштування кількісного завдання.')
-        checkQuantityPayload({ ...quantity, title: text, day: selected })
+        const next = { ...toRaw(quantity), unit_label: plannerText(quantity.unit_label, unitLabelRules) }
+        checkQuantityPayload({ ...next, title: text, day: selected })
+        entry = quantityCreateEntry({ id: crypto.randomUUID(), title: text, day: selected, quantity: next })
       }
       await importJournal(accountId)
       if (version !== generation) return false
       let flight
       try {
-        flight = (recover || current?.rejected || !current)
+        flight = entry
           ? await journal.begin(accountId, {
-            ...quantityCreateEntry({ id: crypto.randomUUID(), title: text, day: selected, quantity: toRaw(quantity) }),
+            ...entry,
             replaces: current?.id, expectedVersion, allowedStates: recover ? ['recovery'] : ['rejected'],
             visibleCreateGroups,
           })
@@ -756,9 +757,20 @@ export function usePlanner({ auth, client, createTransport, storage, enableQuant
           throw new Error('Метрика, одиниця або план змінилися. Відкрийте нову дію.')
         }
       }
-      checkQuantityPayload(payload)
+      // Validate the final input to a new command, including a reviewed successor.
+      // Exact retries below use the journal's command without this preflight.
+      const raw = toRaw(payload)
+      let next = raw
+      if (action === 'rename') {
+        next = { ...raw, title: plannerText(raw.title, taskTitleRules) }
+      } else if (['configure', 'configure_plan_goal'].includes(action) && raw.metric === 'count') {
+        next = { ...raw, unit_label: plannerText(raw.unit_label, unitLabelRules) }
+      } else if (action === 'correct_execution') {
+        next = { ...raw, reason: plannerText(raw.reason, correctionReasonRules) }
+      }
+      checkQuantityPayload(next)
       const cmd = {
-        id: crypto.randomUUID(), taskId: item.id, action, version: item.planner_version, payload: toRaw(payload),
+        id: crypto.randomUUID(), taskId: item.id, action, version: item.planner_version, payload: next,
       }
       let flight
       try {
@@ -863,9 +875,10 @@ export function usePlanner({ auth, client, createTransport, storage, enableQuant
     rows => Boolean(rows.find(row => row.id === item.id)?.occurrence),
   )
   const rename = (item, text) => {
-    if (!text.trim()) { error.value = 'Введіть назву завдання.'; return false }
-    if (item.metric === 'count') return changeQuantity('rename', item, { title: text.trim() })
-    return mutation(repo => repo.rename(item, text), rows => rows.find(row => row.id === item.id)?.title === text.trim())
+    if (item.metric === 'count') return changeQuantity('rename', item, { title: text })
+    let title
+    try { title = plannerText(text, taskTitleRules) } catch (cause) { error.value = cause.message; return false }
+    return mutation(repo => repo.rename(item, title), rows => rows.find(row => row.id === item.id)?.title === title)
   }
   const assign = (item, day) => {
     if (day && !isCalendarDay(day)) { error.value = 'Оберіть коректну дату.'; return false }

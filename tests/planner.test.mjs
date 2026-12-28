@@ -9,6 +9,8 @@ import { IDBFactory } from 'fake-indexeddb'
 import { createCommandJournal, indexedCommandStore } from '../src/lib/command-journal.js'
 import { usePlanner } from '../src/composables/usePlanner.js'
 import { completionChoices, createDraftFingerprint, createPlannerRepository, duplicateTaskDraft, formatCalendarDay, isCalendarDay, planLocked, stepCalendarDay } from '../src/lib/planner.js'
+import { plannerTextError, taskTitleRules, unitLabelRules } from '../src/lib/planner-text.js'
+import { plannerTextView } from '../src/lib/planner-text-input.js'
 import { deferred, flush, mountSfc, mountView } from './auth-test-utils.mjs'
 import { memoryStorage, plannerDatabase } from './planner-test-utils.mjs'
 
@@ -62,6 +64,63 @@ async function page(db, storage = memoryStorage(), auth = reactive({ user: { id:
   await idle(state)
   return { state, storage, auth, stop: () => scope.stop() }
 }
+
+test('D4: invalid Boolean create and rename leave the journal and every RPC untouched', async t => {
+  const db = plannerDatabase(), storage = memoryStorage(), journal = journalFor(storage)
+  const { state, stop } = await page(db, storage, undefined, { journal })
+  t.after(stop)
+  const before = await journal.snapshot('A')
+  const calls = db.calls.length
+  const input = 'Нова\0 назва'
+  state.title.value = input
+  assert.equal(await state.create(), false)
+  assert.match(state.error.value, /неприйнятний символ/)
+  assert.equal(state.title.value, input)
+  assert.deepEqual(await journal.snapshot('A'), before)
+  assert.equal(db.calls.length, calls)
+  state.title.value = 'Завдання 📚'
+  assert.equal(await state.create(), true)
+  const [item] = state.items.value
+  const after = await journal.snapshot('A')
+  const afterCalls = db.calls.length
+  assert.equal(await state.rename(item, '\uD800'), false)
+  assert.equal(await state.rename(item, 'я'.repeat(256)), false)
+  assert.equal(db.calls.length, afterCalls, 'no write or load for reconciliation')
+  assert.deepEqual(await journal.snapshot('A'), after)
+  assert.equal(await state.rename(item, '  日本語 📚  '), true)
+  assert.equal(db.rows.tasks[0].title, '日本語 📚')
+})
+
+test('D4: a legacy Boolean command above 255 repeats exactly, but its replacement is validated', async t => {
+  const db = plannerDatabase(), storage = memoryStorage(), journal = journalFor(storage)
+  const long = '📚'.repeat(256)
+  const legacy = { id: crypto.randomUUID(), protocol: 1, title: long, day: '2026-11-29' }
+  storage.setItem(`planner:pending:A:${legacy.id}`, JSON.stringify(legacy))
+  const rpc = db.client.rpc
+  const attempts = []
+  db.client.rpc = async (name, args) => {
+    if (args.p_action === 'create') {
+      attempts.push(args)
+      if (attempts.length === 1) throw new Error('missing response')
+      if (attempts.length === 2) return { data: 'week_closed' }
+    }
+    return rpc(name, args)
+  }
+  const { state, stop } = await page(db, storage, undefined, { journal })
+  t.after(stop)
+  assert.equal(await state.create(), false)
+  assert.equal(await state.create(), false)
+  assert.deepEqual(attempts[1], attempts[0])
+  assert.equal(attempts[1].p_task_id, legacy.id)
+  assert.equal(attempts[1].p_title, long)
+  const before = await journal.snapshot('A')
+  const calls = db.calls.length
+  assert.equal(await state.create('2026-12-01'), false)
+  assert.match(state.error.value, /255/)
+  assert.deepEqual(await journal.snapshot('A'), before)
+  assert.equal(attempts.length, 2)
+  assert.equal(db.calls.length, calls)
+})
 
 test('Boolean closed-week create preserves exact retries until proved and admits just one correction', async () => {
   const db = plannerDatabase()
@@ -360,8 +419,8 @@ test('dialog resets on open, blocks advanced settings and preserves input when s
   })
   const { state, unmount } = await mountSfc('../src/components/PlannerCreateTaskDialog.vue', {}, [
     'dialog', 'advanced', 'day', 'days', 'executionType', 'minimum', 'maximum',
-    'open', 'submit', 'returnToOnce', 'managePending', 'title', 'draftMoved',
-  ], { defineProps: () => props, defineExpose() {}, createDraftFingerprint })
+    'open', 'submit', 'returnToOnce', 'managePending', 'title', 'draftMoved', 'titleError',
+  ], { defineProps: () => props, defineExpose() {}, createDraftFingerprint, plannerTextView, plannerTextError, taskTitleRules, unitLabelRules })
   const { title } = state
   title.value = 'Previous draft'
   state.dialog.value = { open: false, showModal() { this.open = true }, close() { this.open = false } }
@@ -432,6 +491,20 @@ test('dialog resets on open, blocks advanced settings and preserves input when s
   state.managePending('discard')
   assert.equal(state.dialog.value.open, false)
   assert.deepEqual(managed, ['postpone', 'legacy'])
+  props.pending = null
+  props.draftNeedsRecovery = false
+  const original = { title: `${'📚'.repeat(127)}\n${'📚'.repeat(127)}` }
+  await state.open(duplicateTaskDraft(original))
+  assert.equal(title.value, `${original.title} (копія)`)
+  assert.equal([...title.value].length, 263)
+  assert.match(state.titleError.value, /255/)
+  await state.submit()
+  assert.equal(submissions.length, 3)
+  assert.equal(title.value, `${original.title} (копія)`)
+  title.value = 'Дублікат\n📚'
+  await state.submit()
+  assert.equal(submissions.at(-1).title, 'Дублікат\n📚')
+  assert.equal([...original.title].length, 255)
   unmount()
 })
 

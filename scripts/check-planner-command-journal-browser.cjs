@@ -195,7 +195,7 @@ async function run() {
        if (pathname === '/journal-fixture') return res.writeHead(200, { 'content-type': type.html }).end('<!doctype html>')
        if (['/audit-command-journal.js', '/planner-boolean-journal.js', '/planner.js', '/command-identity.js',
          '/command-evidence.js', '/command-journal-import.js', '/command-journal-upgrade.js',
-         '/planner-quantity-journal.js'].includes(pathname)) {
+          '/planner-quantity-journal.js', '/planner-text.js'].includes(pathname)) {
          const source = await readFile(resolve(__dirname, '../src/lib', pathname.replace(/^\/(?:audit-)?/, '')))
         return res.writeHead(200, { 'content-type': type.js }).end(source)
       }

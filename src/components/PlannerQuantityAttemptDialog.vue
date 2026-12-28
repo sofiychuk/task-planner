@@ -6,6 +6,8 @@ import PlannerQuantityFields from './PlannerQuantityFields.vue'
 import PlannerQuantityReviewChoices from './PlannerQuantityReviewChoices.vue'
 import { describeQuantityValue, displayQuantity, quantityBounds, quantityConfig, quantityDecimal, quantityGoalFields, quantityMerge, quantityResolvedAction } from '../lib/planner-quantity.js'
 import { formatCalendarDay, isCalendarDay, plannerWriteMessage } from '../lib/planner.js'
+import { correctionReasonRules, plannerText, plannerTextError, taskTitleRules, unitLabelRules } from '../lib/planner-text.js'
+import { plannerTextView, submitPlannerTextOnEnter } from '../lib/planner-text-input.js'
 import { staleActionBlock } from '../lib/planner-quantity-journal.js'
 
 const props = defineProps({
@@ -41,6 +43,8 @@ const day = ref(payload.day ?? '')
 const useToday = ref(payload.day_intent === 'today')
 const title = ref(payload.title ?? '')
 const reason = ref(payload.reason ?? '')
+const titleView = plannerTextView(() => title.value, value => { title.value = value })
+const reasonView = plannerTextView(() => reason.value, value => { reason.value = value })
 const historical = action === 'correct_execution'
 const changesExecution = ['edit_execution', 'delete_execution'].includes(action)
 const requiresEntry = changesExecution || historical
@@ -48,6 +52,9 @@ const fields = ref({
   ...quantityGoalFields(payload), unit: payload.unit_label ?? '', step: displayQuantity(payload.step ?? '1'),
 })
 const planFields = ref(quantityGoalFields(payload.plan_goal))
+const titleError = computed(() => action === 'rename' ? plannerTextError(title.value, taskTitleRules) : '')
+const reasonError = computed(() => historical ? plannerTextError(reason.value, correctionReasonRules) : '')
+const unitError = computed(() => editableConfig && action === 'configure' ? plannerTextError(fields.value.unit, unitLabelRules) : '')
 const verb = {
   configure: 'Налаштувати вимірювання', correct_goal: 'Виправити ціль',
   repair: 'Відновити план', rename: 'Перейменувати завдання', assign: 'Змінити планову дату',
@@ -71,8 +78,7 @@ const revised = computed(() => {
       return { payload: { day: day.value || null } }
     }
     if (rejected && action === 'rename') {
-      if (!title.value.trim()) throw new Error('Введіть назву завдання.')
-      return { payload: { title: title.value.trim() } }
+      return { payload: { title: plannerText(title.value, taskTitleRules) } }
     }
     if (editableConfig) {
       const bounds = value => quantityBounds(value.mode, value.minimum, value.maximum)
@@ -83,8 +89,7 @@ const revised = computed(() => {
       return { payload: next }
     }
     if (historical) {
-      const next = { ...payload, reason: reason.value.trim() }
-      if (!next.reason) throw new Error('Поясніть причину корекції.')
+      const next = { ...payload, reason: plannerText(reason.value, correctionReasonRules) }
       if (payload.change_kind === 'amount') next.amount = quantityDecimal(amount.value)
       if (payload.change_kind === 'date') {
         if (!isCalendarDay(day.value) || day.value > props.today) throw new Error('Оберіть фактичну дату не пізніше сьогодні.')
@@ -121,7 +126,7 @@ const stopReason = computed(() => {
   return localError.value
 })
 const blocked = computed(() => props.disabled || props.busy || reading.value || (requiresEntry && !entry.value)
-  || Boolean(stopReason.value || revised.value.error)
+  || Boolean(stopReason.value || revised.value.error || titleError.value)
   || merge.value?.conflicts.some(field => !choices.value[field.key]))
 
 onMounted(async () => {
@@ -175,6 +180,7 @@ async function submit() {
       <p v-if="action === 'assign'">Планова дата: {{ formatCalendarDay(item?.occurrence?.planned_day, true) || 'без дати' }} →
         {{ formatCalendarDay(payload.day, true) || 'без дати' }}</p>
       <p v-if="action === 'rename'">Нова назва: {{ payload.title }}</p>
+      <p v-if="!rejected && titleError" role="alert" class="text-red-700">{{ titleError }}</p>
       <p v-if="execution && payload.amount != null">Запропоновано: {{ displayQuantity(payload.amount) }} {{ base?.quantity_unit_label }} ·
         {{ payload.day_intent === 'today' ? 'сьогодні за часом сервера' : formatCalendarDay(payload.day, true) }}</p>
       <p v-if="entry">Поточний запис: {{ displayQuantity(entry.result_amount) }} {{ entry.quantity_unit_label }} ·
@@ -188,7 +194,9 @@ async function submit() {
           <input v-model="day" required type="date" class="block rounded border p-2" />
         </label>
         <label class="block">Пояснення
-          <textarea v-model="reason" required maxlength="2000" class="block rounded border p-2" />
+          <textarea v-model="reasonView" aria-required="true" :aria-invalid="Boolean(reasonError)"
+            :aria-describedby="reasonError ? 'review-reason-error' : undefined" class="block rounded border p-2" />
+          <span v-if="reasonError" id="review-reason-error" role="alert" class="block text-red-700">{{ reasonError }}</span>
         </label>
       </fieldset>
       <fieldset v-if="editableExecution" :disabled="busy || disabled || !!stopReason" class="space-y-2">
@@ -204,14 +212,18 @@ async function submit() {
         <input v-model="day" type="date" :disabled="busy || disabled || !!stopReason" class="block rounded border p-2" />
       </label>
       <label v-if="rejected && action === 'rename'" class="block">Назва завдання
-        <input v-model="title" type="text" required :disabled="busy || disabled || !!stopReason" class="block w-full rounded border p-2" />
+        <textarea v-model="titleView" rows="1" aria-required="true" :aria-invalid="Boolean(titleError)"
+          :aria-describedby="titleError ? 'review-title-error' : undefined"
+          :disabled="busy || disabled || !!stopReason" class="block w-full resize-none rounded border p-2"
+          @keydown.enter.exact="submitPlannerTextOnEnter" />
+        <span v-if="titleError" id="review-title-error" role="alert" class="block text-red-700">{{ titleError }}</span>
       </label>
-      <PlannerQuantityFields v-if="editableConfig" v-model="fields" :goal-only="action === 'correct_goal'" :disabled="busy || disabled || !!stopReason" />
+      <PlannerQuantityFields v-if="editableConfig" v-model="fields" check-unit :goal-only="action === 'correct_goal'" :disabled="busy || disabled || !!stopReason" />
       <div v-if="editableConfig && payload.plan_goal">
         <p class="font-medium">Окрема ціль цього плану</p>
         <PlannerQuantityFields v-model="planFields" goal-only :disabled="busy || disabled || !!stopReason" />
       </div>
-      <AuthAlert v-if="rejected" :message="revised.error" />
+      <AuthAlert v-if="!titleError && !reasonError && !unitError" :message="revised.error" />
       <p v-if="action === 'delete' || action === 'delete_execution'">Цю дію не можна скасувати.</p>
       <PlannerQuantityReviewChoices v-if="merge" v-model="choices" :conflicts="merge.conflicts" :disabled="disabled || !!stopReason" />
       <div class="flex gap-3">

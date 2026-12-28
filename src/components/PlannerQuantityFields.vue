@@ -1,6 +1,15 @@
 <script setup>
+import { computed, ref, useId } from 'vue'
+import { plannerTextError, unitLabelRules } from '../lib/planner-text.js'
+import { plannerTextView, submitPlannerTextOnEnter } from '../lib/planner-text-input.js'
+
 const fields = defineModel({ type: Object, required: true })
-defineProps({ goalOnly: Boolean, disabled: Boolean })
+const unitView = plannerTextView(() => fields.value.unit, value => { fields.value.unit = value })
+const props = defineProps({ goalOnly: Boolean, disabled: Boolean, checkUnit: Boolean })
+const touched = ref(false)
+const unitErrorId = useId()
+const unitError = computed(() => props.checkUnit || touched.value
+  ? plannerTextError(fields.value.unit, unitLabelRules) : '')
 </script>
 
 <template>
@@ -8,8 +17,11 @@ defineProps({ goalOnly: Boolean, disabled: Boolean })
     <div v-if="!goalOnly" class="grid gap-3 sm:grid-cols-2">
       <label class="block min-w-0">
         <span class="block text-sm font-medium">Одиниця вимірювання</span>
-        <input v-model="fields.unit" type="text" required maxlength="120" placeholder="Наприклад, сторінки"
-          class="w-full rounded border border-slate-300 p-2" />
+        <textarea v-model="unitView" rows="1" aria-required="true" :aria-invalid="Boolean(unitError)"
+          :aria-describedby="unitError ? unitErrorId : undefined" placeholder="Наприклад, сторінки"
+          class="block w-full resize-none rounded border border-slate-300 p-2" @input="touched = true" @blur="touched = true"
+          @keydown.enter.exact="submitPlannerTextOnEnter" />
+        <span v-if="unitError" :id="unitErrorId" role="alert" class="block text-sm text-red-700">{{ unitError }}</span>
       </label>
       <label class="block min-w-0">
         <span class="block text-sm font-medium">Крок кнопок +/−</span>
