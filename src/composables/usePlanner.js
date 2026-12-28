@@ -913,7 +913,7 @@ export function usePlanner({ auth, client, createTransport, storage, enableQuant
     }, 'Не вдалося зберегти виконання.')
   }
 
-  watch(() => auth.user?.id, async userId => {
+  watch([() => auth.user?.id, () => auth.sessionGeneration], async ([userId, sessionGeneration]) => {
     const version = ++generation
     repository = null
     items.value = []
@@ -946,8 +946,9 @@ export function usePlanner({ auth, client, createTransport, storage, enableQuant
     needsReload.value = false
     error.value = ''
     if (!userId) return
-    const isCurrent = () => version === generation && auth.user?.id === userId
-    repository = createPlannerRepository(createTransport ? createTransport(userId, isCurrent) : client,
+    const isCurrent = () => version === generation && auth.user?.id === userId &&
+      auth.sessionGeneration === sessionGeneration
+    repository = createPlannerRepository(createTransport ? createTransport(userId, isCurrent, sessionGeneration) : client,
       userId, { quantity: enableQuantity })
     if (version === generation) await reload()
   }, { immediate: true, flush: 'sync' })

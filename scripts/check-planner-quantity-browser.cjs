@@ -46,20 +46,16 @@ async function run() {
     const legacy = { id: 'legacy', metric: 'binary', title: 'Legacy zero', planner_version: '1',
       occurrence: { id: 'legacy-occurrence' }, snapshot_compatible: true, execution: null, has_executions: true }
     const mutate = action => calls.filter(c => c.name === 'planner_mutate_v2' && c.body.p_action === action)
-    const seedSession = ({ account }) => {
-      const exp = Math.floor(Date.now() / 1000) + 6000
-      const b64 = data => btoa(JSON.stringify(data)).replace(/=+$/, '')
-      localStorage.setItem('sb-127-auth-token', JSON.stringify({
-        access_token: `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ sub: account, exp })}.local`,
-        refresh_token: 'local', expires_at: exp, user: { id: account, aud: 'authenticated', email: 'fake@example.test' },
-      }))
-    }
+    const { dbName, authRow, fixtureSession, primeAuth } = require('./auth-browser-fixture.cjs')
+    const setSession = (page, id) => page.evaluate(authRow, { dbName, value: fixtureSession(id) })
     const mockSupabase = async route => {
       const request = route.request()
       const url = new URL(request.url())
       if (url.origin === app) return route.continue()
       if (url.origin !== 'http://127.0.0.1:19873') return route.abort()
-      const headers = { 'access-control-allow-origin': app, 'access-control-allow-headers': '*',
+      const headers = { 'access-control-allow-origin': app,
+        'access-control-allow-headers': request.headers()['access-control-request-headers'] ??
+          'authorization, apikey, content-type, x-client-info, accept-profile, content-profile',
         'access-control-allow-methods': 'POST, GET, OPTIONS', 'content-type': 'application/json' }
       if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers })
       const json = (value, status = 200) => route.fulfill({ status, headers, body: JSON.stringify(value) })
@@ -147,8 +143,8 @@ async function run() {
       return json('applied')
     }
     const prepareContext = async browserContext => {
-      await browserContext.addInitScript(seedSession, { account })
       await browserContext.route('**/*', mockSupabase)
+      await primeAuth(browserContext, app, account)
     }
     await prepareContext(context)
     await page.goto(`${app}/planner`)
@@ -385,23 +381,34 @@ async function run() {
       const saveMode = page.getByRole('button', { name: 'Зберегти', exact: true })
       await historyMode.selectOption('simple')
       const beforeSettings = calls.length
-      await page.evaluate(seedSession, { account: '10000000-0000-4000-8000-000000000002' })
+      await setSession(page, '10000000-0000-4000-8000-000000000002')
       await saveMode.click()
       await page.getByRole('alert').getByText(/сесія ще не узгоджені/).waitFor()
       assert.equal(calls.length, beforeSettings)
       assert.equal(await historyMode.inputValue(), 'simple')
-      await page.evaluate(seedSession, { account })
-      await page.getByRole('button', { name: 'Оновити налаштування', exact: true }).click()
+      const restored = await setSession(page, account)
+      await page.evaluate(() => document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('auth').retryStorage())
+      await page.waitForFunction(generation =>
+        document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('auth').sessionGeneration === generation,
+      restored.generation)
       await page.waitForFunction(() => document.querySelector('select')?.disabled === false)
-      assert.equal(await historyMode.inputValue(), 'simple')
       assert.equal(calls.slice(beforeSettings).filter(call => call.name === 'planner_set_quantity_history_mode' && call.body.p_mode).length, 0)
+      await historyMode.selectOption('simple')
       await saveMode.click()
       await page.getByText('Налаштування збережено.').waitFor()
       missingHistory = true
+      // The unavailable placeholder is also rendered while loading. Wait for
+      // all capability responses before navigating, rather than cancelling
+      // WebKit's in-flight cross-origin probes.
+      const probes = ['planner_mutate_v2', 'planner_quantity_history', 'planner_set_quantity_history_mode']
+        .map(name => page.waitForResponse(response => response.request().method() === 'POST' &&
+          new URL(response.url()).pathname.endsWith(`/${name}`)).then(response => response.finished()))
       await page.reload()
+      await Promise.all(probes)
       await page.getByText('Кількісний облік ще недоступний.').waitFor()
       await page.goto(`${app}/planner`)
       await page.getByRole('button', { name: '+ Створити завдання', exact: true }).waitFor()
+      await page.locator('[aria-label="Завдання Planner"][aria-busy="true"]').waitFor({ state: 'hidden' })
       assert.equal(await page.getByText('Після виправлення', { exact: true }).count(), 0)
     }
     assert.deepEqual(errors, [])

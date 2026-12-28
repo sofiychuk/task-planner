@@ -137,6 +137,8 @@ async function handleResend() {
     <form class="space-y-5" novalidate @submit.prevent="handleSubmit">
       <AuthAlert v-if="formError" :message="formError" />
       <AuthAlert v-if="formSuccess" variant="success" :message="formSuccess" />
+      <AuthAlert v-if="formSuccess && auth.callbackSupported === false"
+        message="Відкрийте оригінальне посилання з листа в сучасному браузері, де доступне сховище IndexedDB." />
 
       <FormField
         id="login-email"

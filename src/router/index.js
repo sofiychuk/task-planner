@@ -3,7 +3,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 import DashboardView from '../views/DashboardView.vue'
 import PlannerView from '../views/PlannerView.vue'
 import SettingsView from '../views/SettingsView.vue'
-import { consumeRecoveryRedirect, getSafeRedirectPath, inspectAuthUrl, stripAuthParameters } from '../lib/auth-redirect'
+import { consumeRecoveryRedirect, consumeUnsupportedAuthLink, getSafeRedirectPath, inspectAuthUrl, stripAuthParameters } from '../lib/auth-redirect'
 import { pinia } from '../stores'
 import { useAuthStore } from '../stores/auth'
 
@@ -94,6 +94,10 @@ router.beforeEach(async (to) => {
     // Guards and the app shell share the same initialization promise, so a
     // reload with a persisted session never flashes the login page.
     await auth.initialize()
+
+    if (consumeUnsupportedAuthLink()) {
+        return { name: 'auth-callback', query: { invalidLink: '1' }, replace: true }
+    }
 
     // Recovery sessions are authenticated too: intercept before guest guards
     // and before the email-confirmation callback can redirect to the planner.

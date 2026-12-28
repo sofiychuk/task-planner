@@ -20,7 +20,7 @@ let repository
 let generation = 0
 onScopeDispose(() => { generation += 1 })
 
-watch(() => auth.user?.id, async account => {
+watch([() => auth.user?.id, () => auth.sessionGeneration], async ([account, sessionGeneration]) => {
   const version = ++generation
   repository = null
   available.value = false
@@ -30,7 +30,8 @@ watch(() => auth.user?.id, async account => {
   error.value = ''
   mode.value = selected.value = 'simple'
   if (!account || !plannerQuantityEnabled) return
-  repository = createPlannerRepository(plannerTransport(account, () => version === generation && auth.user?.id === account),
+  repository = createPlannerRepository(plannerTransport(account, () => version === generation &&
+    auth.user?.id === account && auth.sessionGeneration === sessionGeneration, sessionGeneration),
     account, { quantity: true })
   await reload(repository, version)
 }, { immediate: true, flush: 'sync' })

@@ -1,14 +1,16 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
 import AuthAlert from '../../components/auth/AuthAlert.vue'
+import AuthAccountSwitch from '../../components/auth/AuthAccountSwitch.vue'
 import AuthCard from '../../components/auth/AuthCard.vue'
 import AppSpinner from '../../components/ui/AppSpinner.vue'
-import { getSafeRedirectPath, getCapturedAuthState, clearCapturedAuthState } from '../../lib/auth-redirect'
+import { getSafeRedirectPath, takeAuthAttempt } from '../../lib/auth-redirect'
 import { getAuthErrorMessage } from '../../lib/auth-errors'
 import { useAuthStore } from '../../stores/auth'
 import { useActiveView } from '../../composables/useActiveView'
+import { useAuthCallback } from '../../composables/useAuthCallback'
 
 const auth = useAuthStore()
 const route = useRoute()
@@ -20,8 +22,9 @@ const message = ref('')
 
 const confirmedUserId = ref('')
 const confirmedEmail = ref('')
+const confirmedGeneration = ref()
 const isConfirmedAccount = computed(() =>
-  auth.isAuthenticated && auth.user?.id === confirmedUserId.value,
+  auth.isAuthenticated && auth.user?.id === confirmedUserId.value && auth.sessionGeneration === confirmedGeneration.value,
 )
 
 const redirectTarget = computed(() => getSafeRedirectPath(route.query.redirect))
@@ -44,60 +47,35 @@ function goToTarget() {
   if (isActive() && isConfirmedAccount.value) router.replace(redirectTarget.value)
 }
 
-async function processCallback() {
-  const captured = getCapturedAuthState()
-  const initialization = auth.initialize()
-  // The URL is already clean. Consume captured credentials even on failure or
-  // unmount, so a later view cannot accidentally reuse this operation.
-  clearCapturedAuthState()
-  try {
-    await initialization
-    if (!isActive()) return
-    if (captured.errorCode || captured.errorDescription) {
-      throw { code: captured.errorCode, message: captured.errorDescription }
+const { prepare, commit, cancel, discard, switchAccounts, committing } = useAuthCallback(auth, {
+  isActive,
+  accepted(confirmedId, generation) {
+    if (auth.user?.id !== confirmedId || auth.sessionGeneration !== generation) {
+      return fail(getAuthErrorMessage({ code: 'account_changed' }))
     }
-    if (captured.invalidAttempt) throw { code: 'otp_expired' }
-    if (captured.hasSessionTokens && auth.initializationError) {
-      status.value = 'error'
-      message.value = auth.initializationError
-      return
-    }
-    let confirmedId = auth.incomingSessionUserId
-    if (captured.tokenHash) {
-      const type = captured.type || 'signup'
-      if (!['signup', 'email', 'email_change', 'invite', 'magiclink'].includes(type)) {
-        throw { code: 'otp_expired' }
-      }
-      const result = await auth.confirmEmailToken({ tokenHash: captured.tokenHash, type })
-      if (!isActive()) return
-      if (!result.ok) {
-        status.value = 'error'
-        message.value = result.message
-        return
-      }
-      confirmedId = result.userId
-    } else if (!captured.hasSessionTokens) {
-      // An unrelated persisted session is not evidence of confirmation.
-      throw { code: 'otp_expired' }
-    }
-    if (!auth.isAuthenticated || !confirmedId) throw { code: 'otp_expired' }
-    if (auth.user.id !== confirmedId) throw { code: 'account_changed' }
     confirmedUserId.value = auth.user.id
     confirmedEmail.value = auth.user.email || ''
+    confirmedGeneration.value = generation
     status.value = 'success'
-  } catch (error) {
-    if (!isActive()) return
-    status.value = 'error'
-    message.value = getAuthErrorMessage(error)
-  }
+  },
+  failed: fail,
+  cancelled: () => router.replace(auth.isAuthenticated ? '/' : loginLink.value),
+})
+
+function fail(text) {
+  status.value = 'error'
+  message.value = text
 }
 
-onMounted(processCallback)
+onMounted(() => prepare(takeAuthAttempt(), false))
+onBeforeRouteLeave(discard)
 </script>
 
 <template>
+  <AuthAccountSwitch v-if="switchAccounts" :current="switchAccounts.current"
+    :incoming="switchAccounts.incoming" :busy="committing" @confirm="commit(true)" @cancel="cancel" />
   <AuthCard
-    v-if="status === 'loading'"
+    v-else-if="status === 'loading'"
     title="Підтвердження email"
     subtitle="Перевіряємо посилання. Це займає лише кілька секунд."
   >
@@ -153,6 +131,9 @@ onMounted(processCallback)
         class="block text-center text-sm font-medium text-blue-600 hover:text-blue-700"
       >
         Зареєструватися повторно
+      </RouterLink>
+      <RouterLink :to="{ name: 'forgot-password' }" class="block text-center text-sm font-medium text-blue-600">
+        Запросити нове посилання для відновлення пароля
       </RouterLink>
     </div>
   </AuthCard>

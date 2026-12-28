@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const { readFile } = require('node:fs/promises')
 const { createServer } = require('node:http')
 const { basename, resolve } = require('node:path')
+const { dbName, authRow, primeAuth } = require('./auth-browser-fixture.cjs')
 
 async function run() {
   const { PLANNER_BROWSER_MODULE, PLANNER_CHROME, PLANNER_BUILD_DIR, PLANNER_OTHER_BUILD_DIR, PLANNER_BROWSER_QUANTITY,
@@ -59,15 +60,6 @@ async function run() {
     const booleanWrites = [], binaryCreated = new Map(), retiredBinary = new Map(), deletedBinary = new Set()
     let rejectBinary = true, loseBinary = '', hideBinary = false, failConsumedTransport = false, heldCreate
     const visibleBinary = () => hideBinary ? [] : [...binaryCreated.values()]
-    await context.addInitScript(({ account, quantity }) => {
-      const exp = Math.floor(Date.now() / 1000) + 3600, b64 = data => btoa(JSON.stringify(data)).replace(/=+$/, '')
-      localStorage.setItem('sb-127-auth-token', JSON.stringify({
-        access_token: `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ sub: account, exp })}.local`,
-        refresh_token: 'local', expires_at: exp, user: { id: account, aud: 'authenticated', email: 'fake@example.test' },
-      }))
-      Object.defineProperty(navigator, 'locks', { configurable: true, value: quantity
-        ? { request() { throw new Error('Web Locks disabled by test') } } : undefined })
-    }, { account, quantity })
     await context.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.origin === app && url.pathname === '/fixture/delete-context') return route.fulfill({
@@ -154,6 +146,7 @@ async function run() {
       }
       return json('applied')
     })
+    await primeAuth(context, app, account)
     await page.goto(`${app}/planner`)
     const b = page.getByRole('listitem').filter({ hasText: 'Boolean історичний' })
     await b.getByText('Плановий тиждень закрито').waitFor()
@@ -252,7 +245,13 @@ async function run() {
     assert.deepEqual(booleanWrites[0], booleanWrites[1])
     const noJournal = await context.newPage()
     noJournal.on('pageerror', error => errors.push(error))
-    await noJournal.addInitScript(() => Object.defineProperty(window, 'indexedDB', { value: undefined }))
+    await noJournal.addInitScript(() => {
+      const open = IDBFactory.prototype.open
+      IDBFactory.prototype.open = function (name, ...args) {
+        if (name === 'planner-command-journal') throw new DOMException('journal denied', 'SecurityError')
+        return open.call(this, name, ...args)
+      }
+    })
     await noJournal.goto(`${app}/planner`)
     await noJournal.getByRole('button', { name: '+ Створити завдання', exact: true }).click()
     const unavailableForm = createForm(noJournal)
@@ -428,14 +427,14 @@ async function run() {
       const deletingTab = await context.newPage()
       // Just the deletion RPC: do not reconcile the draft from a Planner load.
       await deletingTab.goto(`${app}/fixture/delete-context`)
-      assert.equal(await deletingTab.evaluate(async ({ api, account, id }) => {
-        const { access_token } = JSON.parse(localStorage.getItem('sb-127-auth-token'))
+      const { session: { access_token } } = await deletingTab.evaluate(authRow, { dbName })
+      assert.equal(await deletingTab.evaluate(async ({ api, account, id, access_token }) => {
         const result = await fetch(`${api}/rest/v1/rpc/planner_mutate`, {
           method: 'POST', headers: { 'content-type': 'application/json', Authorization: `Bearer ${access_token}` },
           body: JSON.stringify({ p_account: account, p_action: 'delete', p_task_id: id, p_version: '0' }),
         })
         return result.json()
-      }, { api, account, id: consumed.p_task_id }), 'applied')
+      }, { api, account, id: consumed.p_task_id, access_token }), 'applied')
       assert.ok(deletedBinary.has(consumed.p_task_id))
       hideBinary = false
       await deletingTab.close()

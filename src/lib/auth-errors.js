@@ -24,6 +24,11 @@ const AUTH_ERROR_MESSAGES = {
   session_expired: 'Сесія завершилася. Увійдіть знову.',
   captcha_failed: 'Не вдалося пройти перевірку. Оновіть сторінку і спробуйте ще раз.',
   account_changed: 'Акаунт змінився. Відкрийте посилання для потрібного акаунта ще раз.',
+  BLOCKED: 'Сховище авторизації тимчасово недоступне. Закрийте зайві вкладки Planner, дозвольте зберігання даних сайту й спробуйте ще раз.',
+  OPEN_ERROR: 'Не вдалося відкрити сховище авторизації. Дозвольте зберігання даних сайту й спробуйте ще раз.',
+  VERSION: 'Версія сховища авторизації змінилася. Оновіть вкладку Planner.',
+  auth_network_timeout: 'Сервер авторизації не відповів вчасно. Перевірте стан сесії, перш ніж повторювати дію.',
+  auth_callback_cancelled: 'Дію скасовано. Поточну сесію не змінено.',
 }
 
 export function isAccountExistenceError(error) {
@@ -46,6 +51,9 @@ export function isNetworkError(error) {
 
 export function getAuthErrorMessage(error) {
   if (!error) return GENERIC_MESSAGE
+  if (['OPEN_TIMEOUT', 'CONNECTION', 'CLOSED', 'STATE_MISSING', 'TX_ABORT', 'TX_TIMEOUT'].includes(error.code)) {
+    return AUTH_ERROR_MESSAGES.BLOCKED
+  }
   if (isNetworkError(error)) return NETWORK_MESSAGE
   if (error.name === 'AuthSessionMissingError') return LINK_MESSAGE
 

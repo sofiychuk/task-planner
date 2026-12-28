@@ -11,7 +11,16 @@ export const isPlannerNotSent = cause => cause instanceof PlannerNotSent
 const accountChanged = () => new PlannerNotSent('Акаунт Planner і сесія ще не узгоджені. Оновіть дані перед повтором. Запит не надіслано.')
 const sessionUnavailable = () => new PlannerNotSent('Не вдалося перевірити сесію Planner. Оновіть дані перед повтором. Запит не надіслано.')
 
-export function createPlannerTransport({ supabaseUrl, publishableKey, auth, accountId, isCurrent,
+// Correlate the SDK session with the token being sent; the server still
+// authenticates the JWT. Never use decoded claims as authentication.
+function tokenSubject(token) {
+  try {
+    const parts = token.split('.')
+    if (parts.length === 3) return JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'))).sub
+  } catch { /* malformed token */ }
+}
+
+export function createPlannerTransport({ supabaseUrl, publishableKey, auth, accountId, isCurrent, sessionGeneration,
   verifyUser, fetchImpl = globalThis.fetch }) {
   const url = new URL('rest/v1', `${supabaseUrl.replace(/\/+$/, '')}/`).href
 
@@ -26,7 +35,9 @@ export function createPlannerTransport({ supabaseUrl, publishableKey, auth, acco
     requireCurrent()
     const session = result?.data?.session
     if (result?.error || !session?.access_token) throw sessionUnavailable()
-    if (session.user?.id !== accountId) throw accountChanged()
+    if (session.user?.id !== accountId ||
+        (sessionGeneration !== undefined && (result.data.generation !== sessionGeneration ||
+          tokenSubject(session.access_token) !== accountId))) throw accountChanged()
     return session.access_token
   }
 

@@ -6,6 +6,7 @@ import * as errors from '../src/lib/auth-errors.js'
 import * as validation from '../src/lib/validation.js'
 import { useActiveView } from '../src/composables/useActiveView.js'
 import { useResendCooldown } from '../src/composables/useResendCooldown.js'
+import { useAuthCallback } from '../src/composables/useAuthCallback.js'
 
 export const dataModule = source => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
 export const helperSource = (await readFile(new URL('../src/lib/auth-redirect.js', import.meta.url), 'utf8'))
@@ -36,17 +37,13 @@ export async function storeWith(mock, update = async () => ({ error: null }), ov
     getSupabase: () => mock,
     updatePasswordForAccount: update,
     verifyPasswordAccount: ({ accessToken }) => mock.auth.getUser(accessToken),
-    establishIncomingSession: async credentials => {
-      const { data, error } = await mock.auth.setSession(credentials)
-      return { userId: data?.session?.user?.id, error }
-    },
     ...overrides,
   }
   const source = (await readFile(new URL('../src/stores/auth.js', import.meta.url), 'utf8'))
     .replace("from 'vue'", `from '${import.meta.resolve('vue')}'`)
     .replace("from 'pinia'", `from '${import.meta.resolve('pinia')}'`)
-    .replace("import { establishIncomingSession, getSupabase, updatePasswordForAccount, verifyPasswordAccount } from '../lib/supabase'",
-      `const { establishIncomingSession, getSupabase, updatePasswordForAccount, verifyPasswordAccount } = globalThis.${key}`)
+    .replace("import { getSupabase, updatePasswordForAccount, verifyPasswordAccount } from '../lib/supabase'",
+      `const { getSupabase, updatePasswordForAccount, verifyPasswordAccount } = globalThis.${key}`)
     .replace("'../lib/auth-errors'", `'${new URL('../src/lib/auth-errors.js', import.meta.url).href}'`)
     .replace("'../lib/auth-diagnostics'", `'${new URL('../src/lib/auth-diagnostics.js', import.meta.url).href}'`)
     .replace("'../lib/auth-redirect'", `'${dataModule(helperSource)}'`)
@@ -136,9 +133,10 @@ export async function mountSfc(path, auth, exposed, overrides = {}) {
     .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
   const navigations = []
   const deps = {
-    ...vue, ...helpers, ...errors, ...validation, useActiveView, useResendCooldown,
+    ...vue, ...helpers, ...errors, ...validation, useActiveView, useResendCooldown, useAuthCallback,
     useAuthStore: () => auth,
     useRoute: () => ({ query: {} }),
+    onBeforeRouteLeave: () => {},
     useRouter: () => ({ replace: target => { navigations.push(target); return Promise.resolve() } }),
     ...overrides,
   }

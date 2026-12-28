@@ -14,10 +14,12 @@ const emptyState = () => ({
   hasSessionTokens: false,
   explicitAttempt: false,
   invalidAttempt: false,
+  hasCredentialAttempt: false,
 })
 let capturedState = emptyState()
 let sessionCredentials = null
 let recoveryRedirectConsumed = false
+let unsupportedLink = false
 
 function splitPath(path) {
   const [, pathname, query = '', fragment = ''] = /^([^?#]*)(\?[^#]*)?(#[\s\S]*)?$/.exec(path)
@@ -41,6 +43,7 @@ export function inspectAuthUrl(path) {
   const type = parameter('type')
   const reset = /\/auth\/reset-password\/?$/i.test(pathname)
   const explicitAttempt = [...AUTH_PARAMETERS].some(has)
+  const hasCredentialAttempt = ['access_token', 'refresh_token', 'token_hash', 'token', 'code', 'sb_flow_id'].some(has)
   const recovery = has('recovery') || values('type').some(value => value.toLowerCase() === 'recovery') ||
     (reset && explicitAttempt)
   const invalidAttempt = ['code', 'sb_flow_id', 'token', 'error', 'error_code', 'error_description'].some(has) ||
@@ -55,7 +58,7 @@ export function inspectAuthUrl(path) {
     state: {
       errorCode: parameter('error_code'),
       errorDescription: parameter('error_description') || parameter('error'),
-      tokenHash, type, recovery, hasSessionTokens, explicitAttempt, invalidAttempt,
+      tokenHash, type, recovery, hasSessionTokens, explicitAttempt, invalidAttempt, hasCredentialAttempt,
     },
     credentials,
   }
@@ -66,11 +69,17 @@ export function captureAuthUrlState() {
   if (typeof window === 'undefined') return
   const current = `${window.location.pathname}${window.location.search}${window.location.hash}`
   const { state, credentials } = inspectAuthUrl(current)
-  capturedState = state
-  sessionCredentials = credentials
+  const base = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/')
+  const pathname = window.location.pathname
+  const callback = pathname === `${base}auth/callback`
+  const reset = pathname === `${base}auth/reset-password`
+  unsupportedLink = !callback && !reset && Boolean(
+    state.hasCredentialAttempt || state.recovery || state.errorCode || state.errorDescription)
+  capturedState = callback || reset ? state : emptyState()
+  sessionCredentials = callback || reset ? credentials : null
   recoveryRedirectConsumed = false
   let cleanUrl = stripAuthParameters(current, true)
-  if (state.recovery) {
+  if (capturedState.recovery) {
     // A reload before verification finishes must not become a clean reset for
     // an older session. The reset view removes this marker only on success.
     const [path, query, hash] = splitPath(cleanUrl)
@@ -88,6 +97,18 @@ export function takeSessionCredentials() {
   const credentials = sessionCredentials
   sessionCredentials = null
   return credentials
+}
+
+export function takeAuthAttempt() {
+  const attempt = { ...capturedState, credentials: takeSessionCredentials() }
+  clearCapturedAuthState()
+  return attempt
+}
+
+export function consumeUnsupportedAuthLink() {
+  const result = unsupportedLink
+  unsupportedLink = false
+  return result
 }
 
 export function stripAuthParameters(path, preserveRedirect = false) {

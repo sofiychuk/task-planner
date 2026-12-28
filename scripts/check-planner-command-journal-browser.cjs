@@ -39,22 +39,23 @@ async function arrived({ entered }) {
 const httpError = code => ({ status: 400, data: { code, message: code === '22P05'
   ? 'unsupported Unicode escape sequence' : 'bad JSON' } })
 
-function seed({ account, journal, legacy, silent, unavailable, d2 }) {
+const { key: legacyAuthKey, dbName, authRow, primeAuth, fixtureSession } = require('./auth-browser-fixture.cjs')
+const persistAuth = (page, id, notify = false) =>
+  page.evaluate(authRow, { dbName, value: id ? fixtureSession(id) : null, notify })
+
+function seed({ journal, legacy, silent, unavailable, d2 }) {
   window.auditSession = id => {
     const exp = Math.floor(Date.now() / 1000) + 3600
     const b64 = data => btoa(JSON.stringify(data)).replace(/=+$/, '')
     return { access_token: `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ sub: id, exp })}.local`,
       refresh_token: 'local', expires_at: exp, user: { id, aud: 'authenticated', email: 'fixture@example.test' } }
   }
-  if (!localStorage.getItem('sb-127-auth-token')) {
-    localStorage.setItem('sb-127-auth-token', JSON.stringify(window.auditSession(account)))
-  }
   if (legacy && !localStorage.getItem('audit:seeded')) {
     for (const [key, raw] of legacy) localStorage.setItem(key, raw)
     localStorage.setItem('audit:seeded', 'true')
   }
   // Prevent notifications from masking stale UI in tests that must exercise the
-  // transaction guard. The real Auth BroadcastChannel remains active.
+  // transaction guard. Native auth storage and SDK notifications remain active.
   if (silent) {
     const Channel = window.BroadcastChannel
     window.BroadcastChannel = class extends Channel {
@@ -64,7 +65,9 @@ function seed({ account, journal, legacy, silent, unavailable, d2 }) {
       }
     }
     window.addEventListener('focus', event => event.stopImmediatePropagation(), true)
-    window.addEventListener('storage', event => event.stopImmediatePropagation(), true)
+    window.addEventListener('storage', event => {
+      if (event.key !== 'sb-127-auth-token') event.stopImmediatePropagation()
+    }, true)
     Object.defineProperty(navigator, 'locks', { value: undefined })
   }
   const open = IDBFactory.prototype.open
@@ -139,13 +142,12 @@ const openOwnDraft = page => button(createDialog(page), 'Відкрити чер
 const navigate = (page, path) => page.evaluate(path =>
   document.querySelector('#app').__vue_app__.config.globalProperties.$router.push(path).then(() => null), path)
 const continueCreate = page => button(createDialog(page), 'Продовжити з цим введенням')
-const switchAccount = (page, id, persist = true) => page.evaluate(({ id, persist }) => {
+const switchAccount = (page, id, persist = true) => persist ? persistAuth(page, id, true) : page.evaluate(id => {
   const session = window.auditSession(id)
-  if (persist) localStorage.setItem('sb-127-auth-token', JSON.stringify(session))
-  const channel = new BroadcastChannel('sb-127-auth-token')
-  channel.postMessage({ event: 'SIGNED_IN', session })
-  channel.close()
-}, { id, persist })
+    // Model a stale view independently of SDK events. D3 deliberately does
+    // not accept a BroadcastChannel payload as an authenticated identity.
+    document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('auth').session = session
+}, id)
 
 async function beginBoolean(page, title) {
   await button(page, '+ Створити завдання').click()
@@ -219,28 +221,35 @@ async function run() {
       let day = today
       const rows = new Map(taskFixture ? [[task, makeItem()]] : [])
       let staleRpc = true
+      const apiRequests = new WeakMap()
       const executions = new Set(), receipts = new Map(), binaryUsed = new Set(), calls = [], traffic = [], queue = [], taskReads = [], errors = []
       const controls = {
         rows, executions, calls, traffic, day: value => { day = value }, next: handler => queue.push(handler),
+        apiRequests: page => apiRequests.get(page),
         oldRpc: () => { staleRpc = false }, newRpc: () => { staleRpc = true },
         nextTaskRead: handler => taskReads.push(handler),
         deleteBinary(id) { assert.equal(rows.get(id)?.metric, 'binary'); rows.delete(id) },
         async page({ goto = true, otherBuild = false, oldBuild = false } = {}) {
           const page = await context.newPage()
+          apiRequests.set(page, [])
           page.on('pageerror', error => errors.push(error.message))
           if (otherBuild || oldBuild) {
             const body = await readFile(resolve(oldBuild ? PLANNER_PRE_D1_BUILD_DIR : PLANNER_OTHER_BUILD_DIR, 'index.html'))
             await page.route(`${app}/planner`, route => route.fulfill({ contentType: 'text/html', body }))
           }
+          if (oldBuild) await page.addInitScript(({ key, session }) =>
+            localStorage.setItem(key, JSON.stringify(session)), { key: legacyAuthKey, session: fixtureSession(aId) })
           if (goto) { await page.goto(`${app}/planner`); await plannerReady(page) }
           return page
         },
       }
-      await context.addInitScript(seed, { account: aId, journal, legacy, silent, unavailable, d2 })
+      await context.addInitScript(seed, { journal, legacy, silent, unavailable, d2 })
       await context.route('**/*', async route => {
         const request = route.request(), url = new URL(request.url())
         if (url.origin === app) return route.continue()
         if (url.origin !== 'http://127.0.0.1:19873') return route.abort()
+        // Attribute at interception, before any await or endpoint-specific filtering.
+        apiRequests.get(request.frame().page()).push(request)
         const headers = { 'access-control-allow-origin': app,
           'access-control-allow-headers': request.headers()['access-control-request-headers'] ?? '*',
           'access-control-allow-methods': 'POST, GET, OPTIONS', 'content-type': 'application/json' }
@@ -339,7 +348,7 @@ async function run() {
         if (typeof result === 'object') return json(result.data, result.status)
         return json(result)
       })
-      try { await test(controls); assert.deepEqual(errors, []) }
+      try { await primeAuth(context, app, aId); await test(controls); assert.deepEqual(errors, []) }
       finally { await context.close() }
     }
 
@@ -459,24 +468,31 @@ async function run() {
         assert.deepEqual(await b.evaluate(() => window.journalOpenEvents), ['open'])
         // Deterministically put the new in-app identity ahead of the SDK's
         // storage read, as can happen across Chromium renderer processes.
-        const beforeHandoff = db.traffic.length
+        // B may still finish its capability probes. Only A must send nothing.
+        const requests = db.apiRequests(a)
+        const beforeHandoff = requests.length
         await switchAccount(a, bId, false)
         const mismatch = a.getByRole('alert').getByText(/сесія ще не узгоджені/)
         await mismatch.waitFor()
         await button(a, 'Оновити список').click()
         await mismatch.waitFor()
         await plannerReady(a)
-        assert.equal(db.traffic.length, beforeHandoff, 'neither initial nor manual reload may send before alignment')
+        assert.deepEqual(requests.slice(beforeHandoff).map(request => `${request.method()} ${request.url()}`), [],
+          'neither initial nor manual reload in the mismatched tab may send API HTTP before alignment')
 
-        await a.evaluate(id => localStorage.setItem('sb-127-auth-token', JSON.stringify(window.auditSession(id))), bId)
         const manual = a.waitForRequest(request => request.method() === 'POST'
           && new URL(request.url()).pathname.endsWith(binaryOnly ? '/planner_load' : '/planner_load_v2'))
-        await button(a, 'Оновити список').click()
+        // The aligned generation must arrive through a reread, not through an
+        // old repository that happened to hold the same user ID.
+        const peer = await db.page({ goto: false })
+        await peer.goto(`${app}/journal-fixture`)
+        await persistAuth(peer, bId, true)
         const request = await manual
         assert.equal(request.postDataJSON().p_account, bId)
         const jwt = (await request.headerValue('authorization')).split('.')[1]
         assert.equal(JSON.parse(Buffer.from(jwt, 'base64url').toString()).sub, bId)
         await plannerReady(a)
+        assert.ok(requests.includes(request), 'the aligned load is captured by the same tab-specific counter')
         assert.equal(await a.getByText('Немає завдань без дати.', { exact: true }).isVisible(), true)
         await old.close()
         await a.waitForFunction(() => window.journalOpenEvents.includes('success'))
@@ -492,8 +508,7 @@ async function run() {
       await scenario(async db => {
         db.rows.set(task, { ...boolean })
         const page = await db.page()
-        const setSdkOwner = id => page.evaluate(id =>
-          localStorage.setItem('sb-127-auth-token', JSON.stringify(window.auditSession(id))), id)
+        const setSdkOwner = id => persistAuth(page, id)
         const initial = db.traffic.length
         // Keep the A rows displayed while storage advances to B. A history
         // read and an explicit archive must both stop before any HTTP call.
@@ -507,10 +522,12 @@ async function run() {
         assert.deepEqual(db.calls, [])
         assert.equal(db.rows.get(task).archived_at, undefined)
 
-        await setSdkOwner(aId)
-        await button(page, 'Оновити список').click()
+        const peer = await db.page({ goto: false })
+        await peer.goto(`${app}/journal-fixture`)
+        await persistAuth(peer, aId, true)
+        await page.getByRole('alert').filter({ hasText: /сесія ще не узгоджені/ }).first().waitFor({ state: 'hidden' })
         await plannerReady(page)
-        await button(page, 'Оновити історію').click()
+        await button(page, 'Історія виконань').click()
         await button(page, 'Виправити історичний запис').waitFor()
         assert.ok(db.traffic.slice(initial).some(call => call.name === 'planner_execution_history' && call.account === aId))
         assert.deepEqual(db.calls, [], 'synchronization must not replay archive')
@@ -518,15 +535,7 @@ async function run() {
         await plannerReady(page)
         assert.deepEqual(db.calls.map(c => c.p_action), ['archive'])
         const beforeLogout = db.traffic.length
-        const peer = await db.page({ goto: false })
-        await peer.goto(`${app}/journal-fixture`)
-        await peer.evaluate(() => {
-          const key = 'sb-127-auth-token'
-          localStorage.removeItem(key)
-          const channel = new BroadcastChannel(key)
-          channel.postMessage({ event: 'SIGNED_OUT', session: null })
-          channel.close()
-        })
+        await persistAuth(peer, null, true)
         await page.waitForURL(url => url.pathname === '/login')
         assert.equal(db.traffic.length, beforeLogout)
       }, { d1: true, d2: true, silent: true, historyEntry })

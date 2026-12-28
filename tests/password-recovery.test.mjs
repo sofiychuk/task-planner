@@ -27,7 +27,7 @@ function setLocation(path) {
 }
 
 test('recovery URL capture and one-shot routing survive SDK hash cleanup', () => {
-  setLocation('/#access_token=test&refresh_token=test&type=recovery')
+  setLocation('/auth/callback#access_token=test&refresh_token=test&type=recovery')
   window.location.hash = ''
   assert.equal(helpers.getCapturedAuthState().type, 'recovery')
   assert.equal(helpers.getCapturedAuthState().hasSessionTokens, true)
@@ -35,6 +35,14 @@ test('recovery URL capture and one-shot routing survive SDK hash cleanup', () =>
   assert.equal(helpers.consumeRecoveryRedirect(), false)
   helpers.clearCapturedAuthState()
   assert.equal(helpers.getCapturedAuthState().hasSessionTokens, false)
+})
+
+test('legacy recovery at the site root is cleaned and rejected without a recovery redirect', () => {
+  setLocation('/#access_token=test&refresh_token=test&type=recovery')
+  assert.equal(window.location.hash, '')
+  assert.equal(helpers.takeSessionCredentials(), null)
+  assert.equal(helpers.consumeRecoveryRedirect(), false)
+  assert.equal(helpers.consumeUnsupportedAuthLink(), true)
 })
 
 test('callback marker captures expired links without retaining error parameters', () => {
@@ -129,7 +137,7 @@ test('store actions use Supabase recovery APIs and preserve existing auth', asyn
   const storeSource = (await readFile(new URL('../src/stores/auth.js', import.meta.url), 'utf8'))
     .replace("from 'vue'", `from '${import.meta.resolve('vue')}'`)
     .replace("from 'pinia'", `from '${import.meta.resolve('pinia')}'`)
-    .replace("import { establishIncomingSession, getSupabase, updatePasswordForAccount, verifyPasswordAccount } from '../lib/supabase'", 'const getSupabase = () => globalThis.__recoveryTestSupabase; const updatePasswordForAccount = globalThis.__recoveryTestUpdate; const establishIncomingSession = () => { throw new Error("Unexpected incoming exchange") }; const verifyPasswordAccount = ({ accessToken }) => getSupabase().auth.getUser(accessToken)')
+    .replace("import { getSupabase, updatePasswordForAccount, verifyPasswordAccount } from '../lib/supabase'", 'const getSupabase = () => globalThis.__recoveryTestSupabase; const updatePasswordForAccount = globalThis.__recoveryTestUpdate; const verifyPasswordAccount = ({ accessToken }) => getSupabase().auth.getUser(accessToken)')
     .replace("'../lib/auth-errors'", `'${new URL('../src/lib/auth-errors.js', import.meta.url).href}'`)
     .replace("'../lib/auth-diagnostics'", `'${new URL('../src/lib/auth-diagnostics.js', import.meta.url).href}'`)
     .replace("'../lib/auth-redirect'", `'data:text/javascript;base64,${Buffer.from(helperSource).toString('base64')}'`)
@@ -155,7 +163,6 @@ test('store actions use Supabase recovery APIs and preserve existing auth', asyn
   assert.equal((await auth.signIn({ email: 'user@example.com', password: 'password' })).ok, true)
   assert.equal((await auth.signUp({ email: 'user@example.com', password: 'password' })).needsConfirmation, true)
   assert.equal((await auth.resendConfirmation({ email: 'user@example.com' })).ok, true)
-  assert.equal((await auth.confirmEmailToken({ tokenHash: 'example', type: 'recovery' })).ok, true)
   authCallback('SIGNED_OUT', null)
   assert.equal(auth.isAuthenticated, false)
   assert.equal((await auth.signOut()).ok, true)

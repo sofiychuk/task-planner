@@ -1,8 +1,7 @@
-import { createClient } from '@supabase/supabase-js'
-
 import { captureAuthUrlState } from './auth-redirect'
 import { getUserWithToken, updatePasswordWithToken } from './password-update'
-import { createAuthStorage, importIncomingSession } from './incoming-session'
+import { createAuthRuntime } from './auth-runtime.js'
+import { createSessionStorage } from './session-storage.js'
 import { createPlannerTransport } from './planner-transport.js'
 
 // Clean even when configuration is missing and startup cannot continue.
@@ -17,32 +16,28 @@ if (!supabaseUrl || !supabaseKey) {
     )
 }
 
-// Explicitly retain the installed SDK's default key for existing sessions and tabs.
+// The old key is retired, not imported. All new sessions live in Auth IndexedDB.
 const storageKey = `sb-${new URL(supabaseUrl).hostname.split('.')[0]}-auth-token`
-const storage = createAuthStorage()
-const authConfig = { supabaseUrl, publishableKey: supabaseKey }
+const authConfig = { supabaseUrl, publishableKey: supabaseKey, storageKey }
 let supabase
 
 export function getSupabase() {
-    return supabase ??= createClient(supabaseUrl, supabaseKey, {
-        auth: {
-            storage,
-            storageKey,
-            persistSession: true,
-            autoRefreshToken: true,
-            detectSessionInUrl: false,
-            flowType: 'implicit',
+    return supabase ??= { auth: createAuthRuntime({
+        config: authConfig,
+        storage: createSessionStorage(`planner-auth:${storageKey}`),
+        onOpened() {
+            // Only the previous auth record, after the new authority is usable.
+            // A denial here cannot turn localStorage into a second authority.
+            try { globalThis.localStorage.removeItem(storageKey) } catch { /* inaccessible legacy storage */ }
         },
-    })
+    }) }
 }
 
-export function establishIncomingSession(credentials) {
-    return importIncomingSession({ ...authConfig, storage, storageKey, credentials })
-}
+if (import.meta.hot) import.meta.hot.dispose(() => supabase?.auth.dispose())
 
-export function plannerTransport(accountId, isCurrent) {
+export function plannerTransport(accountId, isCurrent, sessionGeneration) {
     return createPlannerTransport({
-        ...authConfig, accountId, isCurrent, auth: getSupabase().auth,
+        ...authConfig, accountId, isCurrent, sessionGeneration: sessionGeneration ?? null, auth: getSupabase().auth,
         verifyUser: accessToken => getUserWithToken({ ...authConfig, accessToken }),
     })
 }

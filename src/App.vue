@@ -31,9 +31,10 @@ async function handleLogout() {
 
   logoutError.value = ''
   const userAtStart = auth.user?.id
+  const generationAtStart = auth.sessionGeneration
   const result = await auth.signOut()
 
-  if (!result.ok && auth.user?.id === userAtStart) {
+  if (!result.ok && auth.user?.id === userAtStart && auth.sessionGeneration === generationAtStart) {
     logoutError.value = result.message
   }
   // The auth watcher navigates on local sign-out, not on late revocation completion.
@@ -76,6 +77,13 @@ watch(
 
       <div v-if="logoutError" class="mx-auto max-w-6xl px-4 pt-4 sm:px-6">
         <AuthAlert :message="logoutError" />
+      </div>
+
+      <div v-if="auth.storageError" class="mx-auto max-w-6xl px-4">
+        <AuthAlert :message="auth.storageError" />
+        <button type="button" class="mt-2 text-sm font-medium text-blue-600" @click="auth.retryStorage()">
+          Перевірити сховище авторизації
+        </button>
       </div>
 
       <main :class="mainClasses">

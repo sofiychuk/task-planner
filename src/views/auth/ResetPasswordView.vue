@@ -1,16 +1,18 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
 import AuthAlert from '../../components/auth/AuthAlert.vue'
+import AuthAccountSwitch from '../../components/auth/AuthAccountSwitch.vue'
 import AuthCard from '../../components/auth/AuthCard.vue'
 import PasswordField from '../../components/auth/PasswordField.vue'
 import AppSpinner from '../../components/ui/AppSpinner.vue'
-import { clearCapturedAuthState, getCapturedAuthState, getSafeRedirectPath } from '../../lib/auth-redirect'
+import { takeAuthAttempt, getSafeRedirectPath } from '../../lib/auth-redirect'
 import { getAuthErrorMessage } from '../../lib/auth-errors'
 import { validatePassword, validatePasswordConfirmation } from '../../lib/validation'
 import { useAuthStore } from '../../stores/auth'
 import { useActiveView } from '../../composables/useActiveView'
+import { useAuthCallback } from '../../composables/useAuthCallback'
 
 const auth = useAuthStore()
 const route = useRoute()
@@ -33,14 +35,15 @@ const isInvalidNavigation = computed(() => route.query.invalidRecovery === '1')
 // Bind the form to the account that was verified, not a subsequent cross-tab login.
 const recoveryUserId = ref('')
 const recoveryEmail = ref('')
+const recoveryGeneration = ref()
 
 watch([password, confirmation], () => {
   fieldErrors.value = { password: '', confirmation: '' }
   formError.value = ''
 })
 
-watch(() => auth.user?.id, (id) => {
-  if (status.value === 'form' && id !== recoveryUserId.value) {
+watch(() => [auth.user?.id, auth.sessionGeneration], ([id, generation]) => {
+  if (status.value === 'form' && (id !== recoveryUserId.value || generation !== recoveryGeneration.value)) {
     fail(getAuthErrorMessage({ code: 'otp_expired' }))
   }
 })
@@ -54,74 +57,49 @@ function fail(errorMessage) {
 }
 
 watch(isInvalidNavigation, (invalid) => {
-  if (invalid) fail(getAuthErrorMessage({ code: 'otp_expired' }))
+  if (invalid) {
+    discard()
+    fail(getAuthErrorMessage({ code: 'otp_expired' }))
+  }
 })
 
-async function processRecovery() {
-  const captured = getCapturedAuthState()
-  const initialization = auth.initialize()
-  clearCapturedAuthState()
+const { prepare, commit, cancel, discard, switchAccounts, committing } = useAuthCallback(auth, {
+  isActive,
+  accepted: (userId, generation) => openRecovery(userId, generation, true),
+  failed: fail,
+  cancelled: () => router.replace(auth.isAuthenticated ? '/' : { name: 'forgot-password' }),
+})
 
-  try {
-    await initialization
+async function openRecovery(userId, generation, persistProof) {
+  const verified = () => !isInvalidNavigation.value &&
+    Boolean(userId && generation && auth.user?.id === userId && auth.sessionGeneration === generation)
+  if (!verified()) return fail(getAuthErrorMessage({ code: 'otp_expired' }))
+  if (persistProof) {
+    const query = { ...route.query }
+    delete query.recoveryAttempt
+    await router.replace({
+      name: 'reset-password', query, ...(route.hash ? { hash: route.hash } : {}),
+      state: { plannerRecovery: { userId, generation } },
+    })
     if (!isActive()) return
-    if (captured.errorCode || captured.errorDescription) {
-      fail(getAuthErrorMessage({ code: captured.errorCode, message: captured.errorDescription }))
-      return
-    }
-    if (isInvalidNavigation.value || captured.invalidAttempt ||
-        (route.query.recoveryAttempt !== undefined && !captured.hasSessionTokens && !captured.tokenHash) ||
-        (captured.explicitAttempt && !captured.hasSessionTokens && !captured.tokenHash)) {
-      fail(getAuthErrorMessage({ code: 'otp_expired' }))
-      return
-    }
-    if (captured.hasSessionTokens && auth.initializationError) {
-      fail(auth.initializationError)
-      return
-    }
-    // Always verify a token hash, even if another account already has a session.
-    let verifiedUserId = captured.hasSessionTokens ? auth.incomingSessionUserId : ''
-    if (captured.tokenHash) {
-      if (captured.type !== 'recovery') {
-        fail(getAuthErrorMessage({ code: 'otp_expired' }))
-        return
-      }
-      const result = await auth.confirmEmailToken({ tokenHash: captured.tokenHash, type: 'recovery' })
-      if (!isActive()) return
-      if (isInvalidNavigation.value) {
-        fail(getAuthErrorMessage({ code: 'otp_expired' }))
-        return
-      }
-      if (!result.ok) {
-        fail(result.message)
-        return
-      }
-      verifiedUserId = result.userId
-    }
-    if (!auth.isAuthenticated) {
-      fail(getAuthErrorMessage({ code: 'otp_expired' }))
-      return
-    }
-    if ((captured.hasSessionTokens || captured.tokenHash) &&
-        (!verifiedUserId || auth.user.id !== verifiedUserId)) {
-      fail(getAuthErrorMessage({ code: 'account_changed' }))
-      return
-    }
-    if (route.query.recoveryAttempt !== undefined) {
-      const query = { ...route.query }
-      delete query.recoveryAttempt
-      await router.replace({ name: 'reset-password', query, ...(route.hash ? { hash: route.hash } : {}) })
-      if (!isActive()) return
-      if (isInvalidNavigation.value || auth.user?.id !== verifiedUserId) {
-        fail(getAuthErrorMessage({ code: 'account_changed' }))
-        return
-      }
-    }
-    // Supabase recovery creates a normal session. Accept that persisted session
-    // on reload too; Supabase remains the authority for password updates.
-    recoveryUserId.value = auth.user.id
-    recoveryEmail.value = auth.user.email || ''
-    status.value = 'form'
+    if (!verified()) return fail(getAuthErrorMessage({ code: 'account_changed' }))
+  }
+  recoveryUserId.value = userId
+  recoveryGeneration.value = generation
+  recoveryEmail.value = auth.user.email || ''
+  status.value = 'form'
+}
+
+async function processRecovery() {
+  const attempt = takeAuthAttempt()
+  try {
+    await auth.initialize()
+    if (!isActive()) return
+    if (isInvalidNavigation.value) return fail(getAuthErrorMessage({ code: 'otp_expired' }))
+    if (attempt.explicitAttempt) return await prepare(attempt, true)
+    const proof = globalThis.history?.state?.plannerRecovery
+    if (route.query.recoveryAttempt !== undefined || !proof) return fail(getAuthErrorMessage({ code: 'otp_expired' }))
+    await openRecovery(proof.userId, proof.generation, false)
   } catch (error) {
     fail(getAuthErrorMessage(error))
   }
@@ -129,7 +107,7 @@ async function processRecovery() {
 
 async function handleSubmit() {
   if (auth.isBusy || status.value !== 'form' || isInvalidNavigation.value) return
-  if (!auth.isAuthenticated || auth.user.id !== recoveryUserId.value) {
+  if (!auth.isAuthenticated || auth.user.id !== recoveryUserId.value || auth.sessionGeneration !== recoveryGeneration.value) {
     fail(getAuthErrorMessage({ code: 'otp_expired' }))
     return
   }
@@ -168,10 +146,13 @@ async function handleSubmit() {
 }
 
 onMounted(processRecovery)
+onBeforeRouteLeave(discard)
 </script>
 
 <template>
-  <AuthCard v-if="status === 'loading'" title="Новий пароль" subtitle="Перевіряємо посилання.">
+  <AuthAccountSwitch v-if="switchAccounts" :current="switchAccounts.current"
+    :incoming="switchAccounts.incoming" :busy="committing" @confirm="commit(true)" @cancel="cancel" />
+  <AuthCard v-else-if="status === 'loading'" title="Новий пароль" subtitle="Перевіряємо посилання.">
     <div class="flex items-center gap-3 text-sm text-slate-600" role="status" aria-live="polite">
       <AppSpinner class="size-5 text-blue-600" label="Перевіряємо посилання" />
       Перевіряємо посилання…

@@ -59,6 +59,7 @@ test('initial recovery navigation hides the shell even after the persisted sessi
     components: {
       ...authComponents,
       AuthCard: (props, { slots }) => h('section', [h('h1', props.title), slots.default?.()]),
+      AuthAccountSwitch: () => null,
       PasswordField: () => h('input', { type: 'password' }),
     },
   }
@@ -82,7 +83,7 @@ test('initial recovery navigation hides the shell even after the persisted sessi
   }
 
   assert.equal(router.currentRoute.value.fullPath, path)
-  reset = await mountView('ResetPasswordView', auth, ['status', 'message', 'recoveryQuery'], {
+  reset = await mountView('ResetPasswordView', auth, ['status', 'message', 'recoveryQuery', 'switchAccounts'], {
     useRoute: () => router.currentRoute.value,
     useRouter: () => router,
   })

@@ -3,7 +3,7 @@ import test from 'node:test'
 import { reactive } from 'vue'
 import { createClient } from '@supabase/supabase-js'
 import { getUserWithToken, updatePasswordWithToken } from '../src/lib/password-update.js'
-import { createAuthStorage, importIncomingSession } from '../src/lib/incoming-session.js'
+import { inspectImplicit } from '../src/lib/incoming-session.js'
 import { logAuthError } from '../src/lib/auth-diagnostics.js'
 import {
   helpers, location, storeWith, routerWith, deferred, sessionFor,
@@ -40,21 +40,25 @@ test('redirects strip credentials, nested redirects and normalized auth destinat
   }
 })
 
-test('startup explicitly exchanges captured credentials once and preserves failure independently of an older session', async () => {
+test('startup never exchanges held credentials; the callback consumes them once and preserves an older session on failure', async () => {
   location('/auth/callback#access_token=synthetic-B&refresh_token=synthetic&type=signup')
   const mock = authMock()
   let calls = 0
-  mock.auth.setSession = async credentials => {
+  mock.auth.verifyIncoming = async ({ credentials }) => {
     calls++
     assert.equal(credentials.access_token, 'synthetic-B')
     assert.equal(window.location.hash, '')
-    return { error: { code: 'otp_expired' } }
+    throw { code: 'otp_expired' }
   }
   const auth = await storeWith(mock)
   await Promise.all([auth.initialize(), auth.initialize()])
+  assert.equal(calls, 0)
+  const attempt = helpers.takeAuthAttempt()
+  assert.equal(helpers.takeAuthAttempt().credentials, null)
+  assert.equal((await auth.prepareCallback(attempt, new AbortController().signal)).code, 'otp_expired')
   assert.equal(calls, 1)
   assert.equal(auth.user.id, 'A')
-  assert.ok(auth.initializationError)
+  assert.equal(auth.initializationError, '')
   assert.equal(helpers.takeSessionCredentials(), null)
   helpers.clearCapturedAuthState()
 })
@@ -64,7 +68,10 @@ test('incomplete incoming credentials fail without replacing an existing account
   const auth = await storeWith(authMock())
   await auth.initialize()
   assert.equal(auth.user.id, 'A')
-  assert.ok(auth.initializationError)
+  const view = await mountView('ResetPasswordView', auth, ['status'])
+  await flush()
+  assert.equal(view.state.status.value, 'error')
+  view.unmount()
   helpers.clearCapturedAuthState()
 })
 
@@ -239,22 +246,29 @@ test('actual SDK local logout clears its session before a failed revocation requ
   assert.equal((await client.auth.getSession()).data.session, null)
 })
 
-test('confirmation verifies a token hash even when a different account is signed in', async () => {
+test('confirmation verifies a token hash but requires consent before switching from a different account', async () => {
   location('/auth/callback?token_hash=synthetic&type=signup')
   let verified = 0
   const auth = reactive({
     isAuthenticated: true, user: sessionFor('A').user,
     initialize: async () => {},
-    confirmEmailToken: async args => {
+    prepareCallback: async args => {
       verified++
       assert.equal(args.type, 'signup')
+      return { ok: true, requiresConfirmation: true, current: 'A', incoming: 'B' }
+    },
+    commitCallback: async (_signal, approval) => {
+      assert.equal(approval, true)
       auth.user = sessionFor('B').user
       return { ok: true, userId: 'B' }
     },
   })
-  const view = await mountView('AuthCallbackView', auth, ['status', 'confirmedEmail', 'goToTarget'])
+  const view = await mountView('AuthCallbackView', auth, ['status', 'confirmedEmail', 'goToTarget', 'switchAccounts', 'commit'])
   await flush()
   assert.equal(verified, 1)
+  assert.equal(auth.user.id, 'A')
+  assert.equal(view.state.switchAccounts.value.incoming, 'B')
+  await view.state.commit(true)
   assert.equal(view.state.status.value, 'success')
   assert.equal(view.state.confirmedEmail.value, 'B@example.invalid')
   assert.equal(view.navigations.length, 0) // Explicit continue, no hidden timer.
@@ -276,7 +290,7 @@ test('failed, reused, invalid-type, or absent confirmation credentials never suc
       isAuthenticated: true, user: sessionFor('A').user,
       initializationError: 'Invalid incoming session',
       initialize: async () => {},
-      confirmEmailToken: async () => ({ ok: false, message: 'Expired or reused' }),
+      prepareCallback: async () => ({ ok: false, message: 'Expired or reused' }),
     }
     const view = await mountView('AuthCallbackView', auth, ['status'])
     await flush()
@@ -292,7 +306,7 @@ test('callback completion after unmount does not update state or navigate', asyn
   const verification = deferred()
   const view = await mountView('AuthCallbackView', {
     isAuthenticated: true, user: sessionFor('A').user,
-    initialize: async () => {}, confirmEmailToken: () => verification.promise,
+    initialize: async () => {}, prepareCallback: () => verification.promise,
   }, ['status'])
   await flush()
   view.unmount()
@@ -307,7 +321,7 @@ test('recovery verifies token hash over older sessions and ignores completion af
   const verification = deferred()
   const auth = reactive({
     isAuthenticated: true, user: sessionFor('A').user,
-    initialize: async () => {}, confirmEmailToken: () => verification.promise,
+    initialize: async () => {}, prepareCallback: () => verification.promise,
   })
   const view = await mountView('ResetPasswordView', auth, ['status'])
   await flush()
@@ -320,10 +334,11 @@ test('recovery verifies token hash over older sessions and ignores completion af
 
 test('reset submission passes its bound identity and ignores late success after account change', async () => {
   location('/auth/reset-password')
+  globalThis.history = { state: { plannerRecovery: { userId: 'A', generation: 'g-A' } } }
   const update = deferred()
   let args
   const auth = reactive({
-    isAuthenticated: true, user: sessionFor('A').user, isBusy: false,
+    isAuthenticated: true, user: sessionFor('A').user, isBusy: false, sessionGeneration: 'g-A',
     initialize: async () => {},
     updatePassword: options => { args = options; return update.promise },
   })
@@ -340,13 +355,15 @@ test('reset submission passes its bound identity and ignores late success after 
   assert.equal(view.state.status.value, 'error')
   assert.equal(view.state.password.value, '')
   view.unmount()
+  delete globalThis.history
 })
 
 test('reset submission completion after unmount does not display success', async () => {
   location('/auth/reset-password')
+  globalThis.history = { state: { plannerRecovery: { userId: 'A', generation: 'g-A' } } }
   const update = deferred()
   const view = await mountView('ResetPasswordView', {
-    isAuthenticated: true, user: sessionFor('A').user, isBusy: false,
+    isAuthenticated: true, user: sessionFor('A').user, isBusy: false, sessionGeneration: 'g-A',
     initialize: async () => {}, updatePassword: () => update.promise,
   }, ['status', 'password', 'confirmation', 'handleSubmit'])
   await flush()
@@ -357,6 +374,7 @@ test('reset submission completion after unmount does not display success', async
   update.resolve({ ok: true })
   await pending
   assert.equal(view.state.status.value, 'form')
+  delete globalThis.history
 })
 
 test('registration clears passwords on success and late login/recovery results cannot navigate', async () => {
@@ -422,6 +440,7 @@ test('diagnostics never include arbitrary names, messages, codes, URLs, or neste
 
 test('actual router guards await initialization, protect routes, sanitize redirects and intercept recovery', async () => {
   location('/planner#access_token=synthetic&refresh_token=synthetic&type=signup')
+  assert.equal(helpers.consumeUnsupportedAuthLink(), true)
   helpers.clearCapturedAuthState()
   let initialized = 0
   const auth = { isAuthenticated: false, initialize: async () => { initialized++ } }
@@ -465,27 +484,30 @@ test('actual router guards await initialization, protect routes, sanitize redire
   }
 })
 
-test('startup success binds incoming implicit credentials to the exchanged account', async () => {
+test('eligible implicit callback binds success to the committed account, never at startup', async () => {
   location('/auth/callback#access_token=synthetic-B&refresh_token=synthetic&type=signup')
-  const auth = await storeWith(authMock())
+  const mock = authMock(null)
+  mock.auth.verifyIncoming = async () => ({ before: { session: null }, user: sessionFor('B').user })
+  mock.auth.acceptIncoming = async () => { mock.emit(sessionFor('B')); return { userId: 'B' } }
+  const auth = await storeWith(mock)
   await auth.initialize()
-  assert.equal(auth.incomingSessionUserId, 'B')
-  assert.equal(auth.user.id, 'B')
+  assert.equal(auth.user, null)
   assert.equal(auth.initializationError, '')
   const view = await mountView('AuthCallbackView', auth, ['status', 'confirmedEmail'])
   await flush()
   assert.equal(view.state.status.value, 'success')
   assert.equal(view.state.confirmedEmail.value, 'B@example.invalid')
+  assert.equal(auth.user.id, 'B')
   view.unmount()
 })
 
 test('successful token verification without a returned session is not confirmation success', async () => {
   location('/')
   const mock = authMock()
-  mock.auth.verifyOtp = async () => ({ data: { session: null, user: sessionFor('B').user }, error: null })
+  mock.auth.verifyIncoming = async () => { throw { code: 'otp_expired' } }
   const auth = await storeWith(mock)
   await auth.initialize()
-  assert.equal((await auth.confirmEmailToken({ tokenHash: 'synthetic', type: 'signup' })).ok, false)
+  assert.equal((await auth.prepareCallback({ tokenHash: 'synthetic', type: 'signup' }, new AbortController().signal)).ok, false)
   assert.equal(auth.user.id, 'A')
 })
 
@@ -494,7 +516,8 @@ test('cross-browser token-hash confirmation works without any pre-existing sessi
   const auth = reactive({
     isAuthenticated: false, user: null,
     initialize: async () => {},
-    confirmEmailToken: async () => {
+    prepareCallback: async () => ({ ok: true, requiresConfirmation: false }),
+    commitCallback: async () => {
       auth.user = sessionFor('B').user
       auth.isAuthenticated = true
       return { ok: true, userId: 'B' }
@@ -507,22 +530,24 @@ test('cross-browser token-hash confirmation works without any pre-existing sessi
   view.unmount()
 })
 
-test('recovery supports new-browser token hashes and persisted-session reloads', async () => {
+test('recovery supports a new browser and requires recovery proof even with a persisted session', async () => {
   for (const incoming of [true, false]) {
     location(incoming ? '/auth/reset-password?token_hash=synthetic&type=recovery' : '/auth/reset-password')
     const auth = reactive({
       isAuthenticated: !incoming, user: incoming ? null : sessionFor('B').user,
       initialize: async () => {},
-      confirmEmailToken: async () => {
+      sessionGeneration: 'g-B',
+      prepareCallback: async () => ({ ok: true, requiresConfirmation: false }),
+      commitCallback: async () => {
         auth.user = sessionFor('B').user
         auth.isAuthenticated = true
-        return { ok: true, userId: 'B' }
+        return { ok: true, userId: 'B', generation: 'g-B' }
       },
     })
     const view = await mountView('ResetPasswordView', auth, ['status', 'recoveryUserId'])
     await flush()
-    assert.equal(view.state.status.value, 'form')
-    assert.equal(view.state.recoveryUserId.value, 'B')
+    assert.equal(view.state.status.value, incoming ? 'form' : 'error')
+    assert.equal(view.state.recoveryUserId.value, incoming ? 'B' : '')
     view.unmount()
   }
 })
@@ -538,7 +563,7 @@ test('invalid, expired and reused recovery links reject an older session', async
     const view = await mountView('ResetPasswordView', {
       isAuthenticated: true, user: sessionFor('A').user,
       initialize: async () => {}, initializationError: 'Invalid incoming link',
-      confirmEmailToken: async () => ({ ok: false, message: 'Expired or reused' }),
+      prepareCallback: async () => ({ ok: false, message: 'Expired or reused' }),
     }, ['status'])
     await flush()
     assert.equal(view.state.status.value, 'error')
@@ -550,8 +575,9 @@ test('invalid, expired and reused recovery links reject an older session', async
 test('callback account changes disable continuation instead of forwarding the new account', async () => {
   location('/auth/callback#access_token=synthetic&refresh_token=synthetic&type=signup')
   const auth = reactive({
-    isAuthenticated: true, user: sessionFor('A').user, incomingSessionUserId: 'A',
-    initialize: async () => {},
+    isAuthenticated: true, user: sessionFor('A').user,
+    initialize: async () => {}, prepareCallback: async () => ({ ok: true }),
+    commitCallback: async () => ({ ok: true, userId: 'A' }),
   })
   const view = await mountView('AuthCallbackView', auth, ['status', 'goToTarget', 'isConfirmedAccount'])
   await flush()
@@ -647,6 +673,11 @@ test('password token snapshot remains immutable if the returned session object i
 const authUrl = 'https://auth.example.invalid'
 const publishableKey = 'synthetic-public'
 const storageKey = 'planner-synthetic-auth'
+function createAuthStorage() {
+  const map = new Map()
+  return { getItem: key => map.get(key) ?? null, setItem: (key, value) => map.set(key, value),
+    removeItem: key => map.delete(key) }
+}
 const bearer = (id, expiresIn = 3600) => `${Buffer.from('{"alg":"HS256"}').toString('base64url')}.${Buffer.from(JSON.stringify({
   sub: id, exp: Math.floor(Date.now() / 1000) + expiresIn,
 })).toString('base64url')}.c3ludGhldGlj`
@@ -701,7 +732,7 @@ test('A1: an explicit session_not_found reply cannot clear a newer SDK session d
   }
 })
 
-test('A1: rejected implicit exchanges exercise real SDK lookup and refresh errors without touching a newer account', async () => {
+test('A1: rejected implicit lookup and expired links do not disturb a newer SDK session', async () => {
   const storage = createAuthStorage()
   const client = sharedClient(storage, async (_url, options) =>
     authResponse(options.headers.Authorization === `Bearer ${a.access_token}` ? { id: 'A' } : { id: 'B' }))
@@ -714,109 +745,31 @@ test('A1: rejected implicit exchanges exercise real SDK lookup and refresh error
     assert.equal((await client.auth.setSession(a)).error, null)
     const lookup = deferred()
     const response = deferred()
-    location(`/auth/callback?recovery=1#access_token=${oldLink.access_token}&refresh_token=${oldLink.refresh_token}&type=recovery`)
-    const auth = await storeWith(client, undefined, {
-      establishIncomingSession: credentials => importIncomingSession({
-        storage, storageKey, credentials, supabaseUrl: authUrl, publishableKey,
-        fetchImpl: async (url, request) => {
-          assert.equal(url, `${authUrl}/auth/v1/user`)
-          assert.equal(request.headers.Authorization, `Bearer ${oldLink.access_token}`)
-          lookup.resolve()
-          return response.promise
-        },
-      }),
-    })
-    const boot = auth.initialize()
+    const lookupPending = inspectImplicit({
+      supabaseUrl: authUrl, publishableKey,
+      fetchImpl: async (url, request) => {
+        assert.equal(url, `${authUrl}/auth/v1/user`)
+        assert.equal(request.headers.Authorization, `Bearer ${oldLink.access_token}`)
+        lookup.resolve()
+        return response.promise
+      },
+    }, oldLink)
     await lookup.promise
     assert.equal((await client.auth.setSession(b)).error, null)
     const newer = storage.getItem(storageKey)
     response.resolve(authResponse({ code: 'session_not_found' }, 403))
-    await boot
-    assert.ok(auth.initializationError)
-    assert.equal(auth.incomingSessionUserId, '')
-    assert.equal(auth.user.id, 'B')
+    await assert.rejects(lookupPending, { code: 'session_not_found' })
+    assert.equal((await client.auth.getSession()).data.session.user.id, 'B')
     assert.equal(storage.getItem(storageKey), newer)
 
-    const expired = await importIncomingSession({
-      storage, storageKey, credentials: credentialsFor('expired', -60), supabaseUrl: authUrl, publishableKey,
-      fetchImpl: async url => {
-        assert.equal(url, `${authUrl}/auth/v1/token?grant_type=refresh_token`)
-        return authResponse({ code: 'refresh_token_not_found' }, 400)
-      },
-    })
-    assert.equal(expired.error.code, 'refresh_token_not_found')
+    await assert.rejects(inspectImplicit({
+      supabaseUrl: authUrl, publishableKey, fetchImpl: () => assert.fail('expired link must not rotate credentials'),
+    }, credentialsFor('expired', -60)), { code: 'otp_expired' })
     assert.equal(storage.getItem(storageKey), newer)
     assert.ok(!events.includes('SIGNED_OUT'))
     helpers.clearCapturedAuthState()
   } finally {
     await client.auth.dispose()
-  }
-})
-
-test('A1: successful isolated exchange can bootstrap the shared SDK, but does not overwrite an intervening change', async () => {
-  location('/')
-  const storage = createAuthStorage()
-  const options = { storage, storageKey, supabaseUrl: authUrl, publishableKey, credentials: credentialsFor('B') }
-  const entered = deferred()
-  const response = deferred()
-  const pending = importIncomingSession({
-    ...options,
-    fetchImpl: async () => { entered.resolve(); return response.promise },
-  })
-  await entered.promise
-  storage.setItem(storageKey, 'newer session')
-  response.resolve(authResponse({ id: 'B' }))
-  assert.equal((await pending).error.code, 'account_changed')
-  assert.equal(storage.getItem(storageKey), 'newer session')
-
-  storage.removeItem(storageKey)
-  let refreshes = 0
-  const result = await importIncomingSession({
-    ...options,
-    credentials: credentialsFor('B', -60),
-    fetchImpl: async url => {
-      refreshes++
-      assert.equal(url, `${authUrl}/auth/v1/token?grant_type=refresh_token`)
-      return authResponse({ ...options.credentials, user: { id: 'B' }, expires_in: 3600, token_type: 'bearer' })
-    },
-  })
-  assert.deepEqual(result, { userId: 'B', error: null })
-  const client = sharedClient(storage, async () => assert.fail('The shared SDK must not re-exchange the link'))
-  try {
-    assert.equal((await client.auth.getSession()).data.session.user.id, 'B')
-    assert.equal(refreshes, 1)
-  } finally {
-    await client.auth.dispose()
-  }
-})
-
-test('A1: SDK startup broadcasts a successfully imported session to an existing client', { timeout: 3000 }, async () => {
-  location('/auth/callback')
-  // Enter the actual SDK browser branch, using Node's BroadcastChannel and
-  // synthetic browser globals. Native browser storage and events are separate.
-  globalThis.document = { visibilityState: 'hidden' }
-  const storage = createAuthStorage()
-  const existing = sharedClient(storage, async () => authResponse({ id: 'A' }))
-  let next
-  try {
-    assert.equal((await existing.auth.setSession(credentialsFor('A'))).error, null)
-    const received = deferred()
-    existing.auth.onAuthStateChange((event, session) => {
-      if (event === 'SIGNED_IN' && session?.user?.id === 'B') received.resolve()
-    })
-    const result = await importIncomingSession({
-      storage, storageKey, credentials: credentialsFor('B'), supabaseUrl: authUrl, publishableKey,
-      fetchImpl: async () => authResponse({ id: 'B' }),
-    })
-    assert.equal(result.userId, 'B')
-    next = sharedClient(storage, async () => assert.fail('The shared SDK must not re-exchange the link'))
-    assert.equal((await next.auth.getSession()).data.session.user.id, 'B')
-    await received.promise
-    assert.equal((await existing.auth.getSession()).data.session.user.id, 'B')
-  } finally {
-    await next?.auth.dispose()
-    await existing.auth.dispose()
-    delete globalThis.document
   }
 })
 
@@ -907,16 +860,17 @@ test('A3: malformed and unsupported recovery never fall back to A, including aft
   }
 })
 
-test('A3: a verified recovery clears its pending marker; a subsequent clean reset can reload', async () => {
+test('A3: a verified recovery clears its pending marker; reload requires matching recovery history proof', async () => {
   location('/auth/reset-password?token_hash=synthetic&type=recovery&redirect=%2Fplanner&x=1#tasks')
   const query = Object.fromEntries(window.location.searchParams)
   assert.equal(query.recoveryAttempt, '1')
   const auth = reactive({
-    isAuthenticated: true, user: sessionFor('A').user,
+    isAuthenticated: true, user: sessionFor('A').user, sessionGeneration: 'g-B',
     initialize: async () => {},
-    confirmEmailToken: async () => {
+    prepareCallback: async () => ({ ok: true }),
+    commitCallback: async () => {
       auth.user = sessionFor('B').user
-      return { ok: true, userId: 'B' }
+      return { ok: true, userId: 'B', generation: 'g-B' }
     },
   })
   const view = await mountView('ResetPasswordView', auth, ['status', 'recoveryUserId'], {
@@ -925,15 +879,18 @@ test('A3: a verified recovery clears its pending marker; a subsequent clean rese
   await flush()
   assert.equal(view.state.status.value, 'form')
   assert.equal(view.state.recoveryUserId.value, 'B')
-  assert.deepEqual(view.navigations, [{ name: 'reset-password', query: { redirect: '/planner', x: '1' }, hash: '#tasks' }])
+  assert.deepEqual(view.navigations, [{ name: 'reset-password', query: { redirect: '/planner', x: '1' },
+    hash: '#tasks', state: { plannerRecovery: { userId: 'B', generation: 'g-B' } } }])
   view.unmount()
 
   location('/auth/reset-password?redirect=%2Fplanner')
+  globalThis.history = { state: view.navigations[0].state }
   const reload = await mountView('ResetPasswordView', auth, ['status', 'recoveryUserId'])
   await flush()
   assert.equal(reload.state.status.value, 'form')
   assert.equal(reload.state.recoveryUserId.value, 'B')
   reload.unmount()
+  delete globalThis.history
 })
 
 test('A5: password API retains status for malformed bodies and rejects invalid success shapes', async () => {

@@ -123,6 +123,29 @@ test('Planner does not accept an absence proof with a rotated token or a changed
   assert.equal(fetches, 1, 'a late empty response from a disposed view cannot prove absence')
 })
 
+test('the same user ID cannot admit an old generation or an unrelated JWT', async () => {
+  const jwt = id => `fixture.${Buffer.from(JSON.stringify({ sub: id })).toString('base64url')}.fixture`
+  let row, sends = 0
+  const transport = createPlannerTransport({
+    supabaseUrl, publishableKey, accountId: A, sessionGeneration: 'A-before', isCurrent: () => true,
+    auth: { getSession: async () => row },
+    fetchImpl() { sends++; return Promise.resolve(json('applied')) },
+  })
+  const send = () => transport.rpc('planner_mutate', { p_account: A, p_action: 'archive' })
+  for (const code of ['BLOCKED', 'OPEN_TIMEOUT']) {
+    row = { error: { code } }
+    await assert.rejects(send(), isPlannerNotSent)
+  }
+  row = { data: { generation: 'A-after', session: session(A, jwt(A)) } }
+  await assert.rejects(send(), isPlannerNotSent)
+  row = { data: { generation: 'A-before', session: session(A, jwt(B)) } }
+  await assert.rejects(send(), isPlannerNotSent)
+  assert.equal(sends, 0)
+  row.data.session = session(A, jwt(A))
+  assert.equal((await send()).data, 'applied')
+  assert.equal(sends, 1)
+})
+
 for (const quantity of [false, true]) {
   test(`Planner records not_sent after durable admission without discarding the original proof (Quantity ${quantity})`, async t => {
     const scope = effectScope()

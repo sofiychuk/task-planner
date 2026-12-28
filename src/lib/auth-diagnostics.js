@@ -1,10 +1,10 @@
 const OPERATIONS = new Set([
   'initialize', 'signIn', 'signUp', 'resend', 'resetPassword',
-  'updatePassword', 'confirm', 'signOut',
+  'updatePassword', 'prepareCallback', 'commitCallback', 'signOut',
 ])
 const ERROR_NAMES = new Set([
   'AuthApiError', 'AuthSessionMissingError', 'AuthRetryableFetchError',
-  'AuthUnknownError', 'AbortError', 'TypeError',
+  'AuthUnknownError', 'AuthStorageError', 'AbortError', 'TypeError',
 ])
 
 export function logAuthError(operation, error) {

@@ -1,17 +1,24 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 
-import { establishIncomingSession, getSupabase, updatePasswordForAccount, verifyPasswordAccount } from '../lib/supabase'
+import { getSupabase, updatePasswordForAccount, verifyPasswordAccount } from '../lib/supabase'
 import { getAuthErrorMessage, isAccountExistenceError } from '../lib/auth-errors'
 import { logAuthError } from '../lib/auth-diagnostics'
-import { buildEmailRedirectTo, buildPasswordResetRedirectTo, getCapturedAuthState, takeSessionCredentials } from '../lib/auth-redirect'
+import { buildEmailRedirectTo, buildPasswordResetRedirectTo } from '../lib/auth-redirect'
 
 export const useAuthStore = defineStore('auth', () => {
-  const session = ref(null)
+  const authority = ref({ session: null, generation: undefined })
+  const session = computed({
+    get: () => authority.value.session,
+    set: value => { authority.value = { ...authority.value, session: value } },
+  })
   const isReady = ref(false)
   const pendingAction = ref(null)
   const initializationError = ref('')
-  const incomingSessionUserId = ref('')
+  const storageError = ref('')
+  const sessionGeneration = computed(() => authority.value.generation)
+  const callbackSupported = computed(() => getSupabase().auth.callbackSupported())
+  const candidates = new WeakMap()
 
   let initPromise = null
   let subscription = null
@@ -33,29 +40,21 @@ export const useAuthStore = defineStore('auth', () => {
     if (initPromise) return initPromise
 
     initPromise = (async () => {
-      const credentials = takeSessionCredentials()
-      if (credentials) {
-        try {
-          const exchange = getCapturedAuthState().invalidAttempt
-            ? { error: { code: 'otp_expired' } }
-            : await establishIncomingSession(credentials)
-          if (exchange.error) initializationError.value = getAuthErrorMessage(exchange.error)
-          else incomingSessionUserId.value = exchange.userId
-        } catch (error) {
-          initializationError.value = getAuthErrorMessage(error)
-          logAuthError('initialize', error)
-        }
-      }
       try {
         supabase = getSupabase()
-        const { data } = supabase.auth.onAuthStateChange((event, nextSession) => {
-          // Keep this callback synchronous: awaiting Supabase calls here can deadlock.
+        const { data } = supabase.auth.onAuthStateChange((event, nextSession, error, generation) => {
+          // Runtime notifications come from the authoritative record, not an SDK payload.
+          if (event === 'STORAGE_ERROR') {
+            storageError.value = getAuthErrorMessage(error)
+            return
+          }
+          storageError.value = ''
           if (event === 'SIGNED_OUT') signOutVersion += 1
-          if (session.value?.user?.id !== nextSession?.user?.id) {
+          if (session.value?.user?.id !== nextSession?.user?.id || sessionGeneration.value !== generation) {
             identityVersion += 1
             passwordRequest?.abort()
           }
-          session.value = nextSession
+          authority.value = { session: nextSession, generation }
         })
         subscription = data.subscription
         const result = await supabase.auth.initialize()
@@ -65,15 +64,15 @@ export const useAuthStore = defineStore('auth', () => {
 
         if (error) {
           if (!initializationError.value) initializationError.value = getAuthErrorMessage(error)
+          if (error.name === 'AuthStorageError') storageError.value = getAuthErrorMessage(error)
           logAuthError('initialize', error)
-          if (version === identityVersion) session.value = null
         } else if (version === identityVersion) {
-          session.value = sessionData.session ?? null
+          authority.value = { session: sessionData.session ?? null, generation: sessionData.generation }
         }
       } catch (error) {
         initializationError.value = getAuthErrorMessage(error)
         logAuthError('initialize', error)
-        session.value = null
+        if (error.name === 'AuthStorageError') storageError.value = initializationError.value
       } finally {
         isReady.value = true
       }
@@ -94,7 +93,7 @@ export const useAuthStore = defineStore('auth', () => {
       return await task()
     } catch (error) {
       logAuthError(action, error)
-      return { ok: false, message: getAuthErrorMessage(error) }
+      return { ok: false, code: error?.code, message: getAuthErrorMessage(error) }
     } finally {
       pendingAction.value = null
     }
@@ -114,9 +113,10 @@ export const useAuthStore = defineStore('auth', () => {
         return { ok: false, message: getAuthErrorMessage(error), code: error.code || '' }
       }
 
-      // Do not rely solely on the auth event: navigation can happen right
-      // after this promise resolves and the guard must already see the session.
-      session.value = data.session ?? session.value
+      if (user.value?.id !== data.session?.user?.id || !user.value ||
+          (data.generation !== undefined && data.generation !== sessionGeneration.value)) {
+        return { ok: false, code: 'account_changed', message: getAuthErrorMessage({ code: 'account_changed' }) }
+      }
       return { ok: true }
     })
   }
@@ -139,8 +139,9 @@ export const useAuthStore = defineStore('auth', () => {
         return { ok: false, message: getAuthErrorMessage(error), code: error.code || '' }
       }
 
-      if (data.session) {
-        session.value = data.session
+      if (data.session && (user.value?.id !== data.session.user.id ||
+          (data.generation !== undefined && data.generation !== sessionGeneration.value))) {
+        return { ok: false, code: 'account_changed', message: getAuthErrorMessage({ code: 'account_changed' }) }
       }
 
       // Neutral presentation does not hide distinguishable backend responses.
@@ -200,6 +201,7 @@ export const useAuthStore = defineStore('auth', () => {
       }
       if (!expectedUserId || user.value?.id !== expectedUserId) return changed()
       const version = identityVersion
+      const generation = sessionGeneration.value
       const controller = new AbortController()
       passwordRequest = controller
       const isCurrent = () => !controller.signal.aborted &&
@@ -210,6 +212,7 @@ export const useAuthStore = defineStore('auth', () => {
         if (!isCurrent()) return changed()
         if (sessionError) return failure(sessionError)
         const snapshot = data.session
+        if (generation !== undefined && data.generation !== generation) return changed()
         const accessToken = snapshot?.access_token
         if (snapshot?.user?.id !== expectedUserId || !accessToken) return changed()
         // Verify this exact token with the server, not the local user object.
@@ -217,6 +220,12 @@ export const useAuthStore = defineStore('auth', () => {
         if (!isCurrent()) return changed()
         if (verified.error) return failure(verified.error)
         if (verified.data.user?.id !== expectedUserId) return changed()
+        if (generation !== undefined) {
+          const latest = await supabase.auth.getSession()
+          if (!isCurrent()) return changed()
+          if (latest.error) return failure(latest.error)
+          if (latest.data.generation !== generation || latest.data.session?.user?.id !== expectedUserId) return changed()
+        }
         const { error } = await updatePasswordForAccount({
           accessToken,
           password, expectedUserId, signal: controller.signal,
@@ -235,22 +244,32 @@ export const useAuthStore = defineStore('auth', () => {
     })
   }
 
-  async function confirmEmailToken({ tokenHash, type }) {
-    return runAction('confirm', async () => {
-      const { data, error } = await supabase.auth.verifyOtp({
-        token_hash: tokenHash,
-        type,
-      })
-
-      if (error) {
-        return { ok: false, message: getAuthErrorMessage(error), code: error.code || '' }
+  function prepareCallback(attempt, signal) {
+    return runAction('prepareCallback', async () => {
+      const candidate = await supabase.auth.verifyIncoming(attempt, signal)
+      if (signal.aborted) throw { code: 'auth_callback_cancelled' }
+      const before = candidate.before.session?.user
+      const requiresConfirmation = Boolean(before && before.id !== candidate.user.id)
+      candidates.set(signal, { candidate, requiresConfirmation })
+      signal.addEventListener('abort', () => candidates.delete(signal), { once: true })
+      return {
+        ok: true, requiresConfirmation,
+        current: before?.email || before?.id || '',
+        incoming: candidate.user.email || candidate.user.id,
       }
+    })
+  }
 
-      if (!data.session?.user?.id) {
-        return { ok: false, message: getAuthErrorMessage({ code: 'otp_expired' }), code: 'otp_expired' }
+  function commitCallback(signal, approved = false) {
+    return runAction('commitCallback', async () => {
+      const entry = candidates.get(signal)
+      candidates.delete(signal)
+      if (!entry || signal.aborted || (entry.requiresConfirmation && !approved)) {
+        throw { code: 'auth_callback_cancelled' }
       }
-      session.value = data.session
-      return { ok: true, userId: data.session.user.id }
+      const { userId, generation } = await supabase.auth.acceptIncoming(entry.candidate, signal)
+      if (user.value?.id !== userId || sessionGeneration.value !== generation) throw { code: 'account_changed' }
+      return { ok: true, userId, generation }
     })
   }
 
@@ -258,7 +277,9 @@ export const useAuthStore = defineStore('auth', () => {
     return runAction('signOut', async () => {
       const localSignOutAtStart = signOutVersion
       const identityAtStart = identityVersion
-      const { error } = await supabase.auth.signOut({ scope: 'local' })
+      const options = { scope: 'local' }
+      if (sessionGeneration.value !== undefined) options.expectedGeneration = sessionGeneration.value
+      const { error } = await supabase.auth.signOut(options)
 
       if (error) {
         // A local removal is enough. Do not inspect/refresh a newer session
@@ -288,22 +309,31 @@ export const useAuthStore = defineStore('auth', () => {
     })
   }
 
+  async function retryStorage() {
+    const { error } = await getSupabase().auth.initialize()
+    if (error) storageError.value = getAuthErrorMessage(error)
+  }
+
   return {
     session,
     user,
     isReady,
     pendingAction,
     initializationError,
-    incomingSessionUserId,
+    storageError,
+    sessionGeneration,
+    callbackSupported,
     isAuthenticated,
     isBusy,
     initialize,
+    retryStorage,
     signIn,
     signUp,
     resendConfirmation,
     requestPasswordReset,
     updatePassword,
-    confirmEmailToken,
+    prepareCallback,
+    commitCallback,
     signOut,
   }
 })

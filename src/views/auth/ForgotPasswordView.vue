@@ -74,6 +74,8 @@ async function editEmail() {
   >
     <form class="space-y-5" novalidate :aria-busy="isSubmitting" @submit.prevent="handleSubmit">
       <AuthAlert v-if="formError" :message="formError" />
+      <AuthAlert v-if="auth.callbackSupported === false"
+        message="Для відновлення пароля потрібне сховище IndexedDB. Відкрийте оригінальне посилання з листа в сучасному браузері, де дозволено зберігання даних сайту." />
       <template v-if="sent">
         <AuthAlert
           variant="success"

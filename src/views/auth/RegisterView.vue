@@ -168,6 +168,8 @@ async function handleResend() {
       </p>
 
       <AuthAlert v-if="formError" :message="formError" />
+      <AuthAlert v-if="auth.callbackSupported === false"
+        message="Для підтвердження email потрібне сховище IndexedDB. Відкрийте оригінальне посилання в сучасному браузері, де дозволено зберігання даних сайту." />
 
       <button
         type="button"
@@ -200,6 +202,8 @@ async function handleResend() {
   >
     <form class="space-y-5" novalidate @submit.prevent="handleSubmit">
       <AuthAlert v-if="formError" :message="formError" />
+      <AuthAlert v-if="auth.callbackSupported === false"
+        message="Для реєстрації та підтвердження email потрібне сховище IndexedDB. Дозвольте зберігання даних сайту або скористайтеся підтримуваним браузером." />
 
       <FormField
         id="register-email"
