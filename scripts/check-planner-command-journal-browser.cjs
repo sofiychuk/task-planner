@@ -272,6 +272,7 @@ async function run() {
         const body = request.postDataJSON()
         assert.equal(body.p_account, account, `${name}: p_account must match the authenticated session`)
         traffic.push({ name, account })
+        if (name === 'planner_read_account_zone') return json({ code: 'PGRST202' }, 404)
         if (name === 'planner_load_v2' || name === 'planner_load') {
           const items = [...rows.values()].filter(row => row.kind !== 'recurring'
             && (row.metric === 'binary' || (name === 'planner_load_v2' && row.metric === 'count')))

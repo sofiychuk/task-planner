@@ -102,6 +102,7 @@ async function run() {
         if (/\/(recover|resend)$/.test(url.pathname)) return json({})
         if (url.pathname.includes('/rest/v1/')) {
           assert.ok(!data?.p_account || claims?.sub === data.p_account)
+          if (url.pathname.endsWith('/planner_read_account_zone')) return json({ code: 'PGRST202' }, 404)
           return json({ logical_day: '2026-12-27', items: [], settings: { quantity_history_mode: 'simple' } })
         }
         assert.fail(`unexpected local API ${url.pathname}`)

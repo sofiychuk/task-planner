@@ -77,6 +77,9 @@ async function run() {
       assert.ok(jwt, `${name}: missing authenticated JWT`)
       assert.equal(JSON.parse(Buffer.from(jwt, 'base64url').toString()).sub, body.p_account, `${name}: account and JWT`)
       assert.equal(body.p_account, account)
+      if (name === 'planner_read_account_zone') return route.fulfill({
+        status: 404, headers, body: JSON.stringify({ code: 'PGRST202' }),
+      })
       if (name === 'planner_load' || name === 'planner_load_v2') return json({
         logical_day: today, oldest_open_week: today,
         settings: { quantity_history_mode: 'simple', planner_calendar_version: '0' },

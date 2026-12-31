@@ -1,13 +1,20 @@
 <script setup>
-import { onScopeDispose, ref, watch } from 'vue'
+import { inject, onScopeDispose, ref, watch } from 'vue'
 import AuthAlert from '../components/auth/AuthAlert.vue'
 import { plannerTransport } from '../lib/supabase.js'
 import { isPlannerNotSent } from '../lib/planner-transport.js'
 import { plannerQuantityEnabled } from '../lib/planner-features.js'
 import { createPlannerRepository } from '../lib/planner.js'
 import { useAuthStore } from '../stores/auth.js'
+import { plannerTimeZoneKey } from '../composables/usePlannerTimeZone.js'
 
 const auth = useAuthStore()
+const zones = inject(plannerTimeZoneKey)
+const { state: zoneState, busy: zoneBusy, manualBusy: zoneEndBusy } = zones
+const primaryZone = ref('')
+watch(() => zoneState.value?.primary ?? '', zone => { primaryZone.value = zone }, { immediate: true })
+let zoneOptions = ['UTC']
+try { zoneOptions = ['UTC', ...Intl.supportedValuesOf('timeZone')] } catch { /* Allow typing an IANA name. */ }
 const mode = ref('simple')
 const selected = ref('simple')
 const ready = ref(false)
@@ -104,6 +111,32 @@ async function save() {
 <template>
   <section class="space-y-4">
     <h1 class="text-3xl font-bold">Налаштування</h1>
+    <form v-if="zoneState" class="max-w-md space-y-3 rounded-xl border p-4"
+      @submit.prevent="zones.apply('primary', primaryZone.trim())">
+      <h2 class="text-xl font-semibold">Часовий пояс Planner</h2>
+      <dl class="space-y-1 text-sm">
+        <div><dt class="inline font-medium">Основний: </dt><dd class="inline">{{ zoneState.primary ?? 'не встановлено' }}</dd></div>
+        <div><dt class="inline font-medium">Тимчасовий: </dt><dd class="inline">{{ zoneState.temporary ?? 'немає' }}</dd></div>
+        <div><dt class="inline font-medium">Активний: </dt><dd class="inline">{{ zoneState.active }}</dd></div>
+      </dl>
+      <label class="block">
+        <span class="block font-medium">Вибрати основний пояс</span>
+        <input v-model="primaryZone" list="planner-zones" placeholder="Europe/Kyiv" maxlength="100"
+          class="w-full rounded border p-2" :disabled="zoneBusy" required />
+      </label>
+      <datalist id="planner-zones">
+        <option v-for="zone in zoneOptions" :key="zone" :value="zone" />
+      </datalist>
+      <div class="flex flex-wrap gap-2">
+        <button type="submit" :disabled="zoneBusy || !primaryZone.trim() || zoneState.primary === primaryZone.trim()"
+          class="rounded bg-blue-700 px-4 py-2 text-white disabled:opacity-50">Зберегти основний пояс</button>
+        <button v-if="zoneState.temporary" type="button" :disabled="zoneEndBusy" class="rounded border px-4 py-2"
+          @click="zones.apply('end')">Завершити тимчасовий режим</button>
+      </div>
+    </form>
+    <button v-else type="button" :disabled="zoneBusy" class="text-blue-700 underline" @click="zones.check">
+      Перевірити часовий пояс
+    </button>
     <AuthAlert :message="error" />
     <form v-if="available" class="max-w-md space-y-3 rounded-xl border p-4" @submit.prevent="save">
       <h2 class="text-xl font-semibold">Planner</h2>

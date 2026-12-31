@@ -72,6 +72,7 @@ async function run() {
       const jwt = (await request.headerValue('authorization')).split('.')[1]
       assert.equal(JSON.parse(Buffer.from(jwt, 'base64url').toString()).sub, body.p_account, `${name}: account and JWT`)
       assert.equal(body.p_account, account)
+      if (name === 'planner_read_account_zone') return json({ code: 'PGRST202' }, 404)
       if (name === 'planner_load') return json({ logical_day: day, items: [legacy, ...binaryCopies], settings: {} })
       if (name === 'planner_mutate') {
         if (body.p_action === 'create') {
@@ -386,7 +387,8 @@ async function run() {
       const other = await otherContext.newPage()
       other.on('pageerror', error => errors.push(error.message))
       await other.goto(`${app}/planner`)
-      await other.getByRole('button', { name: 'Налаштувати вимірювання' }).click()
+      const otherCard = other.getByRole('listitem').filter({ hasText: 'Після виправлення' })
+      await otherCard.getByRole('button', { name: 'Налаштувати вимірювання' }).click()
       const otherConfig = other.getByRole('dialog', { name: 'Налаштувати вимірювання' })
       await otherConfig.getByLabel('Крок кнопок').fill('2')
       await otherConfig.getByLabel('Тип цілі').selectOption('max')
@@ -403,7 +405,7 @@ async function run() {
       await review.getByRole('radio', { name: /Залишити актуальне.*15/ }).waitFor()
       await review.getByRole('radio', { name: /Застосувати запропоноване.*20/ }).check()
       const reviewedVersion = item.planner_version
-      await other.getByRole('button', { name: 'Налаштувати вимірювання' }).click()
+      await otherCard.getByRole('button', { name: 'Налаштувати вимірювання' }).click()
       await otherConfig.getByLabel('Крок кнопок').fill('3')
       await otherConfig.getByRole('button', { name: 'Зберегти', exact: true }).click()
       await otherConfig.waitFor({ state: 'hidden' })
@@ -423,7 +425,7 @@ async function run() {
       await card.getByRole('button', { name: 'Налаштувати вимірювання' }).click()
       await configure.getByLabel('Явно застосувати нову ціль також до цього плану').check()
       await other.reload()
-      await other.getByRole('button', { name: 'Налаштувати вимірювання' }).click()
+      await otherCard.getByRole('button', { name: 'Налаштувати вимірювання' }).click()
       await otherConfig.getByRole('textbox', { name: 'Максимум', exact: true }).fill('21')
       await otherConfig.getByRole('button', { name: 'Зберегти', exact: true }).click()
       await otherConfig.waitFor({ state: 'hidden' })

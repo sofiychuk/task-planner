@@ -31,7 +31,7 @@ export function usePlanner({ auth, client, createTransport, storage, enableQuant
   const lease = journal ? null : acquirePlannerJournal()
   journal ??= lease.journal
   const title = ref('')
-  const selectedDay = ref('')
+  const explicitDay = ref('')
   const items = ref([])
   const error = ref('')
   const busy = ref(false)
@@ -53,6 +53,10 @@ export function usePlanner({ auth, client, createTransport, storage, enableQuant
   const draftNeedsRecovery = ref(false)
   const completion = ref(null)
   const logicalDay = ref('')
+  const selectedDay = computed({
+    get: () => explicitDay.value || logicalDay.value,
+    set: day => { explicitDay.value = day },
+  })
   const oldestOpenWeek = ref('')
   const quantityAvailable = ref(false)
   const quantityHistoryMode = ref('simple')
@@ -298,7 +302,6 @@ export function usePlanner({ auth, client, createTransport, storage, enableQuant
     scheduleDeadline(result, repo, version)
     quantityAvailable.value = repo.quantityAvailable()
     quantityHistoryMode.value = result.settings?.quantity_history_mode === 'detailed' ? 'detailed' : 'simple'
-    if (!selectedDay.value) selectedDay.value = result.logical_day
     ready.value = true
     needsReload.value = false
     const observation = observeBoolean(result.items, toReconcile, accountId, version)

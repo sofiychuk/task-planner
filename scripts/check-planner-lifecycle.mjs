@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 
 export const lifecycleMigration = '20261209000000_planner_lifecycle'
 
-export async function checkLifecycle({ admin, connect, scalar, waitForLock, migrate }) {
+export async function checkLifecycle({ admin, connect, scalar, waitForLock, migrate, staleCommands = false }) {
   const account = randomUUID(), other = randomUUID()
   const historical = randomUUID(), historicalFact = randomUUID(), otherTask = randomUUID(), otherFact = randomUUID()
   await admin.query("set time zone 'UTC'")
@@ -172,13 +172,13 @@ export async function checkLifecycle({ admin, connect, scalar, waitForLock, migr
       const waiting = v2('correct_execution', current, '3', adjust, randomUUID(), tab)
       await waitForLock(admin, tab, owner)
       await owner.query('commit')
-      await eq(waiting, 'conflict')
+      await eq(waiting, staleCommands ? 'stale_version' : 'conflict')
     } catch (cause) { await owner.query('rollback'); throw cause }
     await eq(item(current).then(x => x.result_total), '3')
   } else {
     await eq(v2('correct_execution', current, '3', { ...adjust, amount: '3' }), 'applied')
   }
-  await eq(v2('correct_execution', current, '3', adjust), 'conflict')
+  await eq(v2('correct_execution', current, '3', adjust), staleCommands ? 'stale_version' : 'conflict')
   if (tab) {
     await owner.query('begin')
     try {

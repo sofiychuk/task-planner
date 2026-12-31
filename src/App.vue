@@ -1,16 +1,21 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, provide, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import AuthAlert from './components/auth/AuthAlert.vue'
 import AppHeader from './components/layout/AppHeader.vue'
 import AppSpinner from './components/ui/AppSpinner.vue'
 import { getSafeRedirectPath } from './lib/auth-redirect'
+import { plannerTransport } from './lib/supabase'
+import { plannerTimeZoneKey, usePlannerTimeZone } from './composables/usePlannerTimeZone'
 import { useAuthStore } from './stores/auth'
 
 const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
+const zones = usePlannerTimeZone({ auth, route, createTransport: plannerTransport })
+provide(plannerTimeZoneKey, zones)
+const { offer: zoneOffer, notice: zoneNotice, error: zoneError, busy: zoneBusy, manualBusy: zoneEndBusy, state: zoneState } = zones
 
 const logoutError = ref('')
 
@@ -87,6 +92,24 @@ watch(
       </div>
 
       <main :class="mainClasses">
+        <aside v-if="showHeader && (zoneOffer || zoneNotice || zoneError)"
+          aria-label="Часовий пояс Planner" class="mb-4 space-y-2 rounded border border-blue-200 bg-blue-50 p-3 text-sm">
+          <p v-if="zoneNotice" role="status">{{ zoneNotice }}</p>
+          <p v-if="zoneError" role="status">{{ zoneError }}</p>
+          <template v-if="zoneOffer">
+            <p>Виявлено пояс пристрою <strong>{{ zoneOffer.raw }}</strong>. Planner використовує <strong>{{ zoneState.active }}</strong>.</p>
+            <div class="flex flex-wrap gap-2">
+              <button v-if="!zoneOffer.atPrimary" type="button" class="rounded border px-3 py-1" :disabled="zoneBusy"
+                @click="zones.accept('temporary')">Використовувати тимчасово</button>
+              <button v-if="!zoneOffer.atPrimary" type="button" class="rounded border px-3 py-1" :disabled="zoneBusy"
+                @click="zones.accept('primary')">Зробити основним</button>
+              <button v-else type="button" class="rounded border px-3 py-1" :disabled="zoneEndBusy"
+                @click="zones.accept('end')">Завершити тимчасовий режим</button>
+              <button type="button" class="rounded border px-3 py-1" :disabled="zoneBusy"
+                @click="zones.keep">Залишити поточний</button>
+            </div>
+          </template>
+        </aside>
         <RouterView />
       </main>
     </template>

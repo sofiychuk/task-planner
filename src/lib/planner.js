@@ -145,6 +145,18 @@ export function createPlannerRepository(client, userId, { quantity = false } = {
       return checked(client.rpc('planner_load', { p_account: userId }))
     },
     quantityAvailable: () => quantityAvailable,
+    async accountZone(detected, profile) {
+      const { data, error } = await client.rpc('planner_read_account_zone', {
+        p_account: userId, p_detected: detected, p_profile: profile,
+      })
+      if (error?.code === 'PGRST202') return null // Server has not deployed R1 yet.
+      if (error) throw error
+      return data
+    },
+    changeAccountZone: (action, zone, profile, state) => checked(client.rpc('planner_change_account_zone', {
+      p_account: userId, p_action: action, p_zone: zone, p_profile: profile,
+      p_version: state.calendar_version, p_zone_version: state.zone_version,
+    })),
     quantityTaskAbsent: taskId => client.quantityTaskAbsent(taskId),
     quantityCommand: ({ action, taskId, id, version, payload }) => quantityCall('planner_mutate_v2', {
       // Older v2 implementations reject the distinct action instead of

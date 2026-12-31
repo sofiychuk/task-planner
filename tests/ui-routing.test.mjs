@@ -5,6 +5,7 @@ import { compile, createSSRApp, h } from 'vue'
 import { parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
 import { formatCalendarDay } from '../src/lib/planner.js'
+import { plannerTimeZoneKey, usePlannerTimeZone } from '../src/composables/usePlannerTimeZone.js'
 import { authMock, deferred, flush, location, mountView, routerWith, storeWith } from './auth-test-utils.mjs'
 
 const authComponents = {
@@ -23,10 +24,13 @@ async function mountShell(t, auth, router) {
     get meta() { return router.currentRoute.value.meta },
     get query() { return router.currentRoute.value.query },
     get fullPath() { return router.currentRoute.value.fullPath },
+    get name() { return router.currentRoute.value.name },
   }
   const shell = await mountView('App', auth, [
     'isAppReady', 'showHeader', 'isLoggingOut', 'logoutError', 'mainClasses', 'handleLogout',
-  ], { useRoute: () => route, useRouter: () => router })
+    'zones', 'zoneOffer', 'zoneNotice', 'zoneError', 'zoneBusy', 'zoneEndBusy', 'zoneState',
+  ], { useRoute: () => route, useRouter: () => router, plannerTimeZoneKey, usePlannerTimeZone,
+    plannerTransport: () => ({ rpc: async () => ({ data: null }) }) })
   t.after(shell.unmount)
   const render = await renderFor('App')
   return () => renderToString(createSSRApp({
@@ -128,6 +132,7 @@ test('Dashboard, Planner and Settings render distinct content after normal navig
   }
   views.SettingsView.setup = () => ({
     plannerQuantityEnabled: true, available: true, ready: true, busy: false, mode: 'simple', selected: 'simple', saved: false, error: '', save() {},
+    zones: { check() {} }, zoneState: null, zoneBusy: false, zoneEndBusy: false,
   })
   views.SettingsView.components = authComponents
   const router = await routerWith(auth, views)

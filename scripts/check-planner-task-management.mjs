@@ -6,6 +6,7 @@ import { setTimeout } from 'node:timers/promises'
 import { checkQuantity } from './check-planner-quantity.mjs'
 import { checkLifecycle, lifecycleMigration } from './check-planner-lifecycle.mjs'
 import { checkStaleCommands, staleCommandsMigration } from './check-planner-stale-commands.mjs'
+import { checkAccountZones, accountZoneMigration } from './check-planner-time-zones.mjs'
 
 // Intentionally does not read .env.local or connect to Supabase. The supplied
 // PostgreSQL cluster must be disposable and the caller able to create a DB.
@@ -66,6 +67,9 @@ async function waitForLock(observer, blocked, blocker) {
 }
 
 try {
+  const accountZones = process.argv.includes('--account-zones')
+  if (accountZones) assert.ok(['--quantity', '--lifecycle', '--stale-commands'].every(flag => process.argv.includes(flag)),
+    'Use --account-zones together with --quantity --lifecycle --stale-commands')
   if (process.argv.includes('--stale-commands')) assert.ok(process.argv.includes('--lifecycle'),
     'Use --stale-commands together with --lifecycle')
   await cluster.connect()
@@ -97,6 +101,7 @@ try {
       ]) await admin.query(await migrationSql(name))
       if (process.argv.includes('--lifecycle')) await admin.query(await migrationSql(lifecycleMigration))
       if (process.argv.includes('--stale-commands')) await admin.query(await migrationSql(staleCommandsMigration))
+      if (accountZones) await admin.query(await migrationSql(accountZoneMigration))
       await admin.query("select set_config('request.jwt.claim.sub', $1, true)", [a])
       const fresh = await scalar(admin, 'select public.planner_load_v2($1) as value', [a])
       assert.deepEqual(fresh.items, [])
@@ -405,11 +410,19 @@ try {
   console.log('PASS: atomic rollback/retry, undated execution and full recurring FK cascade')
   if (process.argv.includes('--lifecycle')) {
     assert.ok(process.argv.includes('--quantity'), 'Use --lifecycle together with --quantity')
-    await checkLifecycle({ admin, connect, scalar, waitForLock, migrate: () => migration(admin, lifecycleMigration) })
+    if (accountZones) await migration(admin, lifecycleMigration)
+    else await checkLifecycle({ admin, connect, scalar, waitForLock, migrate: () => migration(admin, lifecycleMigration) })
   }
   if (process.argv.includes('--stale-commands')) {
     await checkStaleCommands({ admin, connect, scalar, waitForLock,
-      migrate: () => migration(admin, staleCommandsMigration) })
+      migrate: async () => {
+        await migration(admin, staleCommandsMigration)
+        if (accountZones) await checkAccountZones({ admin, connect, scalar, waitForLock,
+          migrate: () => migration(admin, accountZoneMigration) })
+      } })
+  }
+  if (accountZones) {
+    await checkLifecycle({ admin, connect, scalar, waitForLock, migrate: async () => {}, staleCommands: true })
   }
 } finally {
   await Promise.allSettled(clients.map(client => client.end()))

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, inject, ref, watch } from 'vue'
 import AuthAlert from '../components/auth/AuthAlert.vue'
 import AppSpinner from '../components/ui/AppSpinner.vue'
 import PlannerCalendarButton from '../components/PlannerCalendarButton.vue'
@@ -13,8 +13,10 @@ import { usePlanner } from '../composables/usePlanner.js'
 import { duplicateTaskDraft, formatCalendarDay, planLocked, stepCalendarDay } from '../lib/planner.js'
 import { plannerTransport } from '../lib/supabase'
 import { useAuthStore } from '../stores/auth'
+import { plannerTimeZoneKey } from '../composables/usePlannerTimeZone.js'
 
 const auth = useAuthStore()
+const zones = inject(plannerTimeZoneKey)
 const {
   selectedDay, items, undated, selected, archived, error, busy, ready, needsReload, pending, completion,
   postponedDrafts, postponeDraft, resumeDraft, discardDraft, draftChecks, draftConflicts, verifyDraft,
@@ -27,6 +29,13 @@ const {
   completeQuantity, reopenQuantity, correctExecution, canSendAttempt,
   journalStatus, journalChecking, journalMessage, checkJournal,
 } = usePlanner({ auth, createTransport: plannerTransport })
+
+let loadedCalendarEpoch = zones.calendarEpoch.value
+watch([zones.calendarEpoch, busy], ([epoch, loading]) => {
+  if (loading || loadedCalendarEpoch === epoch) return
+  loadedCalendarEpoch = epoch
+  void reload()
+})
 
 const createDialog = ref(null)
 const deleteDialog = ref(null)

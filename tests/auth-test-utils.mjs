@@ -128,12 +128,14 @@ export async function mountView(name, auth, exposed, overrides = {}) {
 }
 
 export async function mountSfc(path, auth, exposed, overrides = {}) {
+  const { createPlannerTimeZone, plannerTimeZoneKey, usePlannerTimeZone } = await import('../src/composables/usePlannerTimeZone.js')
   const source = await readFile(new URL(path, import.meta.url), 'utf8')
   const script = source.match(/<script setup>([\s\S]*?)<\/script>/)[1]
     .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
   const navigations = []
   const deps = {
     ...vue, ...helpers, ...errors, ...validation, useActiveView, useResendCooldown, useAuthCallback,
+    plannerTimeZoneKey, usePlannerTimeZone, plannerTransport: () => ({ rpc: async () => ({ data: null }) }),
     useAuthStore: () => auth,
     useRoute: () => ({ query: {} }),
     onBeforeRouteLeave: () => {},
@@ -156,6 +158,7 @@ export async function mountSfc(path, auth, exposed, overrides = {}) {
       return () => null
     },
   })
+  app.provide(plannerTimeZoneKey, createPlannerTimeZone())
   app.mount({})
   return { state, navigations, unmount: () => app.unmount() }
 }
